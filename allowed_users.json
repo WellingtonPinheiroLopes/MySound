@@ -1,8 +1,12 @@
 {
   "users": [
     {
-      "username": "wellington",
-      "password_hash": "8d08555bc0db2d1e1c0fc40c3bd06245$ff4381ea2221f056ae18e4f88e93388ab9c96c2885e64ca34eba58901af9ef0f"
+      "username": "Wellington",
+      "password_hash": "a1b2c3d4e5f60718293a4b5c6d7e8f90$4427a7f34e373a588a41e821cf29bb1b6fd65fc6513bcdf0c0018a0c044a34d7"
+    } , 
+    {
+      "username": "Josiany",
+      "password_hash": "a1b2c3d4e5f60718293a4b5c6d7e8f90$4427a7f34e373a588a41e821cf29bb1b6fd65fc6513bcdf0c0018a0c044a34d7"
     }
   ]
 }
