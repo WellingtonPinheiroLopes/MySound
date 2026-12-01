@@ -8,8 +8,8 @@ import time
 import unicodedata
 import urllib.request
 
-from fastapi import FastAPI, Header, HTTPException
-from fastapi.responses import FileResponse, Response
+from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -20,26 +20,10 @@ app = FastAPI()
 USERS_FILE = "allowed_users.json"
 MAX_USERS = 2
 SESSION_TTL_SECONDS = 86400 * 7
-CACHE_TTL_SECONDS = 600
+CACHE_TTL_SECONDS = 1800
 
 cache = {}
 sessions = {}
-
-# Instâncias públicas de áudio direto (sem login no YouTube) para tocar em 2º plano no celular
-PIPED_INSTANCES = [
-    "https://pipedapi.kavin.rocks",
-    "https://pipedapi.tokhmi.xyz",
-    "https://pipedapi.moomoo.me",
-    "https://pipedapi.syncpundit.io",
-    "https://api.piped.projectsegfau.lt",
-]
-
-INVIDIOUS_INSTANCES = [
-    "https://inv.tux.pizza",
-    "https://invidious.nerdvpn.de",
-    "https://invidious.jing.rocks",
-    "https://iv.datura.network",
-]
 
 
 class CredentialsRequest(BaseModel):
@@ -190,14 +174,22 @@ def create_session(username: str) -> str:
     return token
 
 
-def require_authorized_user(authorization: str | None) -> str:
-    if not authorization or not authorization.startswith("Bearer "):
+def require_authorized_user(
+    authorization: str | None = None,
+    token_query: str | None = None,
+) -> str:
+    token = ""
+    if authorization and authorization.startswith("Bearer "):
+        token = authorization.split(" ", 1)[1].strip()
+    elif token_query:
+        token = token_query.strip()
+
+    if not token:
         raise HTTPException(
             status_code=401,
             detail="Autenticação necessária",
         )
 
-    token = authorization.split(" ", 1)[1].strip()
     session = sessions.get(token)
 
     if not session:
@@ -253,25 +245,14 @@ def matches_artist(artist: str, title: str, creator: str) -> bool:
     if artist_text in result_text:
         return True
 
-    # Ignora conectivos curtos ("e", "de", "do") e aceita correspondência parcial para erros de digitação (ex: "fed fabricio")
-    stop_words = {"e", "de", "do", "da", "dos", "das", "o", "a", "os", "as"}
     artist_terms = [
         term for term in artist_text.split()
-        if len(term) > 1 and term not in stop_words
+        if len(term) > 1
     ]
 
-    if not artist_terms:
-        return True
-
-    if all(term in result_text for term in artist_terms):
-        return True
-
-    # Se tiver pelo menos um termo principal forte (>= 4 letras, ex: "fabricio") no resultado da busca específica
-    strong_terms = [term for term in artist_terms if len(term) >= 4]
-    if strong_terms and any(term in result_text for term in strong_terms):
-        return True
-
-    return False
+    return bool(artist_terms) and all(
+        term in result_text for term in artist_terms
+    )
 
 
 def format_duration(seconds):
@@ -284,7 +265,7 @@ def format_duration(seconds):
     return f"{mins}:{secs:02d}"
 
 
-def pick_light_audio_url(info: dict) -> str:
+def pick_light_audio_url(info: dict) -> tuple[str, str]:
     formats = info.get("formats") or []
 
     audio_only = [
@@ -292,23 +273,40 @@ def pick_light_audio_url(info: dict) -> str:
         if item.get("vcodec") == "none"
         and item.get("acodec") != "none"
         and item.get("url")
+        and not str(item.get("protocol", "")).startswith("m3u8")
     ]
 
+    if not audio_only:
+        audio_only = [
+            item for item in formats
+            if item.get("vcodec") == "none"
+            and item.get("acodec") != "none"
+            and item.get("url")
+        ]
+
     if audio_only:
+        # Prioriza m4a/mp4 para melhor suporte a buffer contínuo no celular
+        m4a_pool = [
+            item for item in audio_only
+            if item.get("ext") in ("m4a", "mp4")
+            and (item.get("abr") or item.get("tbr") or 999) <= 140
+        ]
         under_104k = [
             item for item in audio_only
             if (item.get("abr") or item.get("tbr") or 999) <= 104
         ]
 
-        pool = under_104k if under_104k else audio_only
+        pool = m4a_pool or under_104k or audio_only
         best_match = max(
             pool,
             key=lambda item: item.get("abr") or item.get("tbr") or 0,
         )
-        return best_match["url"]
+        ext = best_match.get("ext") or "webm"
+        mime = "audio/mp4" if ext in ("m4a", "mp4") else "audio/webm"
+        return best_match["url"], mime
 
     if info.get("url"):
-        return info["url"]
+        return info["url"], "audio/mp4"
 
     raise HTTPException(
         status_code=404,
@@ -316,66 +314,73 @@ def pick_light_audio_url(info: dict) -> str:
     )
 
 
-def fetch_cloud_audio_fallback(track_id: str) -> str | None:
-    """Busca URL de áudio direto em APIs públicas para tocar em <audio> nativo no celular com tela bloqueada."""
-    headers = {"User-Agent": "Mozilla/5.0"}
+def extract_cached_stream_info(track_id: str, refresh: bool = False) -> dict:
+    now = time.time()
+    cached = cache.get(track_id)
 
-    for base_url in PIPED_INSTANCES:
-        try:
-            req = urllib.request.Request(
-                f"{base_url}/streams/{track_id}",
-                headers=headers,
-            )
-            with urllib.request.urlopen(req, timeout=4) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                streams = data.get("audioStreams") or []
-                valid = [s for s in streams if s.get("url")]
-                if valid:
-                    valid.sort(key=lambda x: x.get("bitrate") or 999999)
-                    return valid[0]["url"]
-        except Exception:
-            continue
+    if (
+        not refresh
+        and cached
+        and now - cached["timestamp"] < CACHE_TTL_SECONDS
+    ):
+        return cached
 
-    for base_url in INVIDIOUS_INSTANCES:
-        try:
-            req = urllib.request.Request(
-                f"{base_url}/api/v1/videos/{track_id}",
-                headers=headers,
-            )
-            with urllib.request.urlopen(req, timeout=4) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                streams = data.get("adaptiveFormats") or []
-                audio_streams = [
-                    s for s in streams
-                    if str(s.get("type", "")).startswith("audio/") and s.get("url")
-                ]
-                if audio_streams:
-                    return audio_streams[0]["url"]
-        except Exception:
-            continue
+    if cached:
+        del cache[track_id]
 
-    return None
+    ydl_opts = {
+        "format": "bestaudio[ext=m4a][abr<=128]/bestaudio[abr<=104]/bestaudio/best",
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+    }
+
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(
+            f"https://www.youtube.com/watch?v={track_id}",
+            download=False,
+        )
+
+    if not info:
+        raise HTTPException(
+            status_code=404,
+            detail="Faixa não encontrada",
+        )
+
+    stream_url, mime_type = pick_light_audio_url(info)
+    entry = {
+        "url": stream_url,
+        "mime": mime_type,
+        "timestamp": now,
+    }
+    cache[track_id] = entry
+    return entry
+
+
+@app.get("/")
+async def serve_index():
+    return FileResponse("index.html")
+
+
+@app.get("/artista.html")
+async def serve_artist_page():
+    return FileResponse("artista.html")
 
 
 @app.get("/icon.svg")
 async def serve_app_icon():
-    svg_content = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+    svg_icon = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
       <defs>
         <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
           <stop offset="0%" stop-color="#3b82f6"/>
           <stop offset="100%" stop-color="#10b981"/>
         </linearGradient>
       </defs>
-      <rect width="512" height="512" rx="115" fill="url(#bg)"/>
-      <circle cx="256" cy="256" r="190" fill="rgba(7,9,13,0.22)"/>
-      <path d="M336 128v178.5c0 33.4-29.5 60.5-66 60.5s-66-27.1-66-60.5 29.5-60.5 66-60.5c14.8 0 28.5 4.5 39.5 12V176l-112 32v130.5c0 33.4-29.5 60.5-66 60.5s-66-27.1-66-60.5 29.5-60.5 66-60.5c14.8 0 28.5 4.5 39.5 12V162c0-12.2 8.2-22.9 20-26.2l116-33c16.8-4.8 39 7.8 39 25.2z" fill="#ffffff"/>
+      <rect width="512" height="512" rx="115" fill="#07090d"/>
+      <rect x="24" y="24" width="464" height="464" rx="96" fill="url(#bg)"/>
+      <path d="M352 128v192c0 35.3-32.2 64-72 64s-72-28.7-72-64 32.2-64 72-64c14.6 0 28.1 3.8 39.5 10.4V176l-119 29.8V352c0 35.3-32.2 64-72 64s-72-28.7-72-64 32.2-64 72-64c14.6 0 28.1 3.8 39.5 10.4V156l184-46v18z" fill="#ffffff"/>
     </svg>"""
-    return Response(content=svg_content, media_type="image/svg+xml")
-
-
-@app.get("/")
-async def serve_index():
-    return FileResponse("index.html")
+    return Response(content=svg_icon, media_type="image/svg+xml")
 
 
 @app.get("/api/auth/status")
@@ -475,60 +480,93 @@ async def get_track(
 ):
     require_authorized_user(authorization)
 
-    now = time.time()
-    cached = cache.get(track_id)
-
-    if (
-        not refresh
-        and cached
-        and now - cached["timestamp"] < CACHE_TTL_SECONDS
-    ):
-        return {"url": cached["url"]}
-
-    if cached:
-        del cache[track_id]
-
-    ydl_opts = {
-        "format": "bestaudio[abr<=96]/bestaudio/best",
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["android", "ios", "web"]
-            }
-        },
-    }
+    token = ""
+    if authorization and authorization.startswith("Bearer "):
+        token = authorization.split(" ", 1)[1].strip()
 
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(
-                f"https://www.youtube.com/watch?v={track_id}",
-                download=False,
-            )
+        extract_cached_stream_info(track_id, refresh=refresh)
+        proxy_url = f"/api/stream/{track_id}?token={token}"
+        return {"url": proxy_url}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Erro ao extrair áudio: {exc}",
+        )
 
-        if info:
-            stream_url = pick_light_audio_url(info)
-            cache[track_id] = {
-                "url": stream_url,
-                "timestamp": now,
-            }
-            return {"url": stream_url}
+
+@app.get("/api/stream/{track_id}")
+async def stream_track_audio(
+    track_id: str,
+    request: Request,
+    token: str | None = None,
+    authorization: str | None = Header(default=None),
+):
+    require_authorized_user(authorization, token_query=token)
+
+    try:
+        stream_info = extract_cached_stream_info(track_id, refresh=False)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+    target_url = stream_info["url"]
+    mime_type = stream_info.get("mime", "audio/mp4")
+
+    req_headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Linux; Android 13; Pixel 7) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/120.0.0.0 Mobile Safari/537.36"
+        )
+    }
+
+    range_header = request.headers.get("range")
+    if range_header:
+        req_headers["Range"] = range_header
+
+    upstream_req = urllib.request.Request(target_url, headers=req_headers)
+
+    try:
+        upstream_resp = urllib.request.urlopen(upstream_req, timeout=20)
     except Exception:
-        pass
+        # Se a URL expirou, renova uma vez automaticamente
+        stream_info = extract_cached_stream_info(track_id, refresh=True)
+        upstream_req = urllib.request.Request(stream_info["url"], headers=req_headers)
+        upstream_resp = urllib.request.urlopen(upstream_req, timeout=20)
 
-    # Fallback de stream nativo para funcionar no Render e tocar com tela bloqueada no celular
-    fallback_url = fetch_cloud_audio_fallback(track_id)
-    if fallback_url:
-        cache[track_id] = {
-            "url": fallback_url,
-            "timestamp": now,
-        }
-        return {"url": fallback_url}
+    status_code = getattr(upstream_resp, "status", 200)
+    response_headers = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "no-cache",
+    }
 
-    raise HTTPException(
-        status_code=404,
-        detail="Stream direto indisponível no momento",
+    for header_name in ("Content-Length", "Content-Range"):
+        val = upstream_resp.headers.get(header_name)
+        if val:
+            response_headers[header_name] = val
+
+    content_type = upstream_resp.headers.get("Content-Type") or mime_type
+
+    def iter_chunks():
+        try:
+            while True:
+                chunk = upstream_resp.read(65536)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            try:
+                upstream_resp.close()
+            except Exception:
+                pass
+
+    return StreamingResponse(
+        iter_chunks(),
+        status_code=status_code,
+        media_type=content_type,
+        headers=response_headers,
     )
 
 
@@ -560,7 +598,6 @@ async def search_tracks(
             entries = (info or {}).get("entries") or []
 
         tracks = []
-        all_valid_entries = []
 
         for entry in entries:
             if not entry or not entry.get("id"):
@@ -570,29 +607,21 @@ async def search_tracks(
             title = entry.get("title") or "Sem título"
             creator = entry.get("uploader") or entry.get("channel") or "Artista"
 
+            if payload.artist_search and not matches_artist(query, title, creator):
+                continue
+
             thumbs = entry.get("thumbnails") or []
             thumb_url = entry.get("thumbnail") or (
                 thumbs[-1]["url"] if thumbs else ""
             )
 
-            track_item = {
+            tracks.append({
                 "id": entry["id"],
                 "title": title,
                 "artist": creator,
                 "duration": format_duration(duration_sec),
                 "thumbnail": thumb_url,
-            }
-            all_valid_entries.append(track_item)
-
-            if payload.artist_search and not matches_artist(query, title, creator):
-                continue
-
-            tracks.append(track_item)
-
-        # Se o usuário digitou com erro ortográfico (ex: "fed fabricio") e o filtro estrito filtrou demais,
-        # retorna todos os resultados encontrados pelo YouTube para aquele cantor (até 100 músicas)
-        if payload.artist_search and len(tracks) < 10 and all_valid_entries:
-            tracks = all_valid_entries
+            })
 
         return {"tracks": tracks}
 
