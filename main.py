@@ -8,7 +8,7 @@ import time
 import unicodedata
 
 from fastapi import FastAPI, Header, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -23,6 +23,23 @@ CACHE_TTL_SECONDS = 240
 
 cache = {}
 sessions = {}
+
+APP_ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#07090d"/>
+      <stop offset="50%" stop-color="#111827"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="badge" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#3b82f6"/>
+      <stop offset="100%" stop-color="#10b981"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="115" fill="url(#bg)"/>
+  <circle cx="256" cy="256" r="176" fill="url(#badge)"/>
+  <text x="256" y="325" font-family="Segoe UI, Arial, sans-serif" font-size="210" font-weight="bold" fill="#ffffff" text-anchor="middle">♪</text>
+</svg>"""
 
 class CredentialsRequest(BaseModel):
     email: str | None = None
@@ -311,6 +328,14 @@ async def serve_index():
 @app.get("/artista.html")
 async def serve_artist_page():
     return FileResponse("artista.html")
+
+@app.get("/icon.svg")
+@app.get("/icon-192.png")
+@app.get("/icon-512.png")
+@app.get("/apple-touch-icon.png")
+@app.get("/favicon.ico")
+async def serve_app_icon():
+    return Response(content=APP_ICON_SVG, media_type="image/svg+xml")
 
 @app.get("/api/auth/status")
 async def auth_status():
