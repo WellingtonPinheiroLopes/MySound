@@ -7,8 +7,9 @@ import secrets
 import time
 import unicodedata
 
-from fastapi import FastAPI, Header, HTTPException
-from fastapi.responses import FileResponse
+import httpx
+from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -17,6 +18,7 @@ import yt_dlp
 app = FastAPI()
 
 USERS_FILE = "allowed_users.json"
+COOKIES_FILE = "cookies.txt"
 MAX_USERS = 2
 SESSION_TTL_SECONDS = 86400 * 7
 CACHE_TTL_SECONDS = 240
@@ -35,6 +37,21 @@ class CredentialsRequest(BaseModel):
 class SearchRequest(BaseModel):
     query: str
     artist_search: bool = False
+
+def get_base_ydl_opts() -> dict:
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "extractor_args": {
+            "youtube": {
+                "player_client": ["android", "ios", "web"]
+            }
+        },
+    }
+    if os.path.exists(COOKIES_FILE):
+        opts["cookiefile"] = COOKIES_FILE
+    return opts
 
 def hash_password(password: str, salt: str | None = None) -> str:
     salt_hex = salt or secrets.token_hex(16)
@@ -281,6 +298,7 @@ def pick_light_audio_url(info: dict) -> str:
         if item.get("vcodec") == "none"
         and item.get("acodec") != "none"
         and item.get("url")
+        and item.get("protocol") in ("https", "http", None)
     ]
 
     if audio_only:
@@ -303,6 +321,42 @@ def pick_light_audio_url(info: dict) -> str:
         status_code=404,
         detail="Stream de áudio não encontrado",
     )
+
+def resolve_youtube_stream_url(track_id: str, refresh: bool = False) -> str:
+    now = time.time()
+    cached = cache.get(track_id)
+
+    if (
+        not refresh
+        and cached
+        and now - cached["timestamp"] < CACHE_TTL_SECONDS
+    ):
+        return cached["raw_url"]
+
+    if cached:
+        del cache[track_id]
+
+    ydl_opts = get_base_ydl_opts()
+    ydl_opts["format"] = "bestaudio[abr<=96]/bestaudio/best"
+
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(
+            f"https://www.youtube.com/watch?v={track_id}",
+            download=False,
+        )
+
+    if not info:
+        raise HTTPException(
+            status_code=404,
+            detail="Faixa não encontrada",
+        )
+
+    raw_url = pick_light_audio_url(info)
+    cache[track_id] = {
+        "raw_url": raw_url,
+        "timestamp": now,
+    }
+    return raw_url
 
 @app.get("/")
 async def serve_index():
@@ -406,46 +460,11 @@ async def get_track(
 ):
     require_authorized_user(authorization)
 
-    now = time.time()
-    cached = cache.get(track_id)
-
-    if (
-        not refresh
-        and cached
-        and now - cached["timestamp"] < CACHE_TTL_SECONDS
-    ):
-        return {"url": cached["url"]}
-
-    if cached:
-        del cache[track_id]
-
-    ydl_opts = {
-        "format": "bestaudio[abr<=96]/bestaudio/best",
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
-    }
-
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(
-                f"https://www.youtube.com/watch?v={track_id}",
-                download=False,
-            )
-
-        if not info:
-            raise HTTPException(
-                status_code=404,
-                detail="Faixa não encontrada",
-            )
-
-        stream_url = pick_light_audio_url(info)
-        cache[track_id] = {
-            "url": stream_url,
-            "timestamp": now,
-        }
-
-        return {"url": stream_url}
+        resolve_youtube_stream_url(track_id, refresh=refresh)
+        # Retorna a rota proxy do próprio servidor para funcionar em qualquer IP (PC e Celular)
+        stream_proxy_url = f"/api/stream/{track_id}?t={int(time.time())}"
+        return {"url": stream_proxy_url}
 
     except HTTPException:
         raise
@@ -454,6 +473,51 @@ async def get_track(
             status_code=500,
             detail=f"Erro ao extrair áudio: {exc}",
         )
+
+@app.get("/api/stream/{track_id}")
+async def proxy_audio_stream(track_id: str, request: Request):
+    try:
+        raw_url = resolve_youtube_stream_url(track_id, refresh=False)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+    req_headers = {}
+    if "range" in request.headers:
+        req_headers["Range"] = request.headers["range"]
+
+    client = httpx.AsyncClient(follow_redirects=True, timeout=30.0)
+    upstream_req = client.build_request("GET", raw_url, headers=req_headers)
+    upstream_resp = await client.send(upstream_req, stream=True)
+
+    # Se o link expirou ou deu 403, tenta renovar uma vez automaticamente
+    if upstream_resp.status_code >= 400:
+        await upstream_resp.aclose()
+        raw_url = resolve_youtube_stream_url(track_id, refresh=True)
+        upstream_req = client.build_request("GET", raw_url, headers=req_headers)
+        upstream_resp = await client.send(upstream_req, stream=True)
+
+    resp_headers = {
+        "Accept-Ranges": "bytes",
+        "Content-Type": upstream_resp.headers.get("content-type", "audio/mp4"),
+    }
+    if "content-length" in upstream_resp.headers:
+        resp_headers["Content-Length"] = upstream_resp.headers["content-length"]
+    if "content-range" in upstream_resp.headers:
+        resp_headers["Content-Range"] = upstream_resp.headers["content-range"]
+
+    async def iter_audio():
+        try:
+            async for chunk in upstream_resp.aiter_bytes(chunk_size=65536):
+                yield chunk
+        finally:
+            await upstream_resp.aclose()
+            await client.aclose()
+
+    return StreamingResponse(
+        iter_audio(),
+        status_code=upstream_resp.status_code,
+        headers=resp_headers,
+    )
 
 @app.post("/api/tracks")
 async def search_tracks(
@@ -467,12 +531,8 @@ async def search_tracks(
     if not query:
         return {"tracks": []}
 
-    ydl_opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "extract_flat": True,
-        "noplaylist": True,
-    }
+    ydl_opts = get_base_ydl_opts()
+    ydl_opts["extract_flat"] = True
 
     try:
         result_limit = 100 if payload.artist_search else 16
