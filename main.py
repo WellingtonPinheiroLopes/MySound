@@ -7,9 +7,8 @@ import secrets
 import time
 import unicodedata
 
-import httpx
-from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi import FastAPI, Header, HTTPException
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -24,23 +23,6 @@ CACHE_TTL_SECONDS = 240
 
 cache = {}
 sessions = {}
-
-# Servidores públicos que extraem áudio do YouTube sem precisar de login/conta
-PIPED_APIS = [
-    "https://pipedapi.kavin.rocks",
-    "https://pipedapi.tokhmi.xyz",
-    "https://pipedapi.moomoo.me",
-    "https://api.piped.projectsegfau.lt",
-    "https://pipedapi.adminforge.de",
-]
-
-INVIDIOUS_APIS = [
-    "https://inv.tux.pizza",
-    "https://invidious.nerdvpn.de",
-    "https://invidious.privacyredirect.com",
-    "https://iv.ggtyler.dev",
-    "https://invidious.perennialte.ch",
-]
 
 class CredentialsRequest(BaseModel):
     email: str | None = None
@@ -299,7 +281,6 @@ def pick_light_audio_url(info: dict) -> str:
         if item.get("vcodec") == "none"
         and item.get("acodec") != "none"
         and item.get("url")
-        and not str(item.get("protocol") or "").startswith("m3u8")
     ]
 
     if audio_only:
@@ -322,117 +303,6 @@ def pick_light_audio_url(info: dict) -> str:
         status_code=404,
         detail="Stream de áudio não encontrado",
     )
-
-def extract_with_ytdlp_clients(track_id: str) -> str | None:
-    # Testa múltiplos clientes internos que não exigem login no YouTube
-    client_profiles = [
-        ["android_vr"],
-        ["ios"],
-        ["tv_embedded"],
-        ["mweb"],
-        ["web_creator"],
-    ]
-
-    for profile in client_profiles:
-        ydl_opts = {
-            "format": "bestaudio[abr<=96]/bestaudio/best",
-            "quiet": True,
-            "no_warnings": True,
-            "noplaylist": True,
-            "nocheckcertificate": True,
-            "extractor_args": {
-                "youtube": {
-                    "player_client": profile
-                }
-            },
-        }
-        try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(
-                    f"https://www.youtube.com/watch?v={track_id}",
-                    download=False,
-                )
-            if info:
-                url = pick_light_audio_url(info)
-                if url:
-                    return url
-        except Exception:
-            continue
-
-    return None
-
-def extract_with_public_mirrors(track_id: str) -> str | None:
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-    }
-    with httpx.Client(timeout=8.0, follow_redirects=True, headers=headers) as client:
-        # 1. Tenta via instâncias Piped (sem login)
-        for base in PIPED_APIS:
-            try:
-                resp = client.get(f"{base}/streams/{track_id}")
-                if resp.status_code == 200:
-                    data = resp.json()
-                    streams = data.get("audioStreams") or []
-                    valid = [s for s in streams if s.get("url")]
-                    if valid:
-                        valid.sort(key=lambda s: s.get("bitrate") or 999999)
-                        return valid[0]["url"]
-            except Exception:
-                continue
-
-        # 2. Tenta via instâncias Invidious (sem login) with local=true (proxy embutido)
-        for base in INVIDIOUS_APIS:
-            try:
-                resp = client.get(f"{base}/api/v1/videos/{track_id}")
-                if resp.status_code == 200:
-                    data = resp.json()
-                    streams = data.get("adaptiveFormats") or []
-                    audio_streams = [
-                        s for s in streams
-                        if str(s.get("type") or "").startswith("audio/") and s.get("url")
-                    ]
-                    if audio_streams:
-                        itag = audio_streams[0].get("itag")
-                        if itag:
-                            return f"{base}/latest_version?id={track_id}&itag={itag}&local=true"
-                        return audio_streams[0]["url"]
-            except Exception:
-                continue
-
-    return None
-
-def resolve_audio_stream(track_id: str, refresh: bool = False) -> str:
-    now = time.time()
-    cached = cache.get(track_id)
-
-    if (
-        not refresh
-        and cached
-        and now - cached["timestamp"] < CACHE_TTL_SECONDS
-    ):
-        return cached["raw_url"]
-
-    if cached:
-        del cache[track_id]
-
-    # 1º tenta extrair direto com clientes sem login do yt-dlp
-    raw_url = extract_with_ytdlp_clients(track_id)
-
-    # 2º se o IP do Render for bloqueado pelo YouTube, usa os mirrors públicos sem login
-    if not raw_url:
-        raw_url = extract_with_public_mirrors(track_id)
-
-    if not raw_url:
-        raise HTTPException(
-            status_code=500,
-            detail="Não foi possível carregar o áudio desta faixa no momento.",
-        )
-
-    cache[track_id] = {
-        "raw_url": raw_url,
-        "timestamp": now,
-    }
-    return raw_url
 
 @app.get("/")
 async def serve_index():
@@ -536,52 +406,54 @@ async def get_track(
 ):
     require_authorized_user(authorization)
 
-    resolve_audio_stream(track_id, refresh=refresh)
-    stream_proxy_url = f"/api/stream/{track_id}?t={int(time.time())}"
-    return {"url": stream_proxy_url}
+    now = time.time()
+    cached = cache.get(track_id)
 
-@app.get("/api/stream/{track_id}")
-async def proxy_audio_stream(track_id: str, request: Request):
-    raw_url = resolve_audio_stream(track_id, refresh=False)
+    if (
+        not refresh
+        and cached
+        and now - cached["timestamp"] < CACHE_TTL_SECONDS
+    ):
+        return {"url": cached["url"]}
 
-    req_headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+    if cached:
+        del cache[track_id]
+
+    ydl_opts = {
+        "format": "bestaudio[abr<=96]/bestaudio/best",
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
     }
-    if "range" in request.headers:
-        req_headers["Range"] = request.headers["range"]
 
-    client = httpx.AsyncClient(follow_redirects=True, timeout=30.0)
-    upstream_req = client.build_request("GET", raw_url, headers=req_headers)
-    upstream_resp = await client.send(upstream_req, stream=True)
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(
+                f"https://www.youtube.com/watch?v={track_id}",
+                download=False,
+            )
 
-    if upstream_resp.status_code >= 400:
-        await upstream_resp.aclose()
-        raw_url = resolve_audio_stream(track_id, refresh=True)
-        upstream_req = client.build_request("GET", raw_url, headers=req_headers)
-        upstream_resp = await client.send(upstream_req, stream=True)
+        if not info:
+            raise HTTPException(
+                status_code=404,
+                detail="Faixa não encontrada",
+            )
 
-    resp_headers = {
-        "Accept-Ranges": "bytes",
-        "Content-Type": upstream_resp.headers.get("content-type", "audio/mp4"),
-    }
-    if "content-length" in upstream_resp.headers:
-        resp_headers["Content-Length"] = upstream_resp.headers["content-length"]
-    if "content-range" in upstream_resp.headers:
-        resp_headers["Content-Range"] = upstream_resp.headers["content-range"]
+        stream_url = pick_light_audio_url(info)
+        cache[track_id] = {
+            "url": stream_url,
+            "timestamp": now,
+        }
 
-    async def iter_audio():
-        try:
-            async for chunk in upstream_resp.aiter_bytes(chunk_size=65536):
-                yield chunk
-        finally:
-            await upstream_resp.aclose()
-            await client.aclose()
+        return {"url": stream_url}
 
-    return StreamingResponse(
-        iter_audio(),
-        status_code=upstream_resp.status_code,
-        headers=resp_headers,
-    )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Erro ao extrair áudio: {exc}",
+        )
 
 @app.post("/api/tracks")
 async def search_tracks(
@@ -603,7 +475,7 @@ async def search_tracks(
     }
 
     try:
-        result_limit = 100 if payload.artist_search else 12
+        result_limit = 100 if payload.artist_search else 16
         search_target = f"ytsearch{result_limit}:{query}"
 
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:

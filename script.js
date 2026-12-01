@@ -54,6 +54,123 @@ let initialSearchDone = false;
 
 const sessionUrlCache = new Map();
 
+// --- Motor de Áudio Invisível (Fallback Automático para Render/Nuvem sem Login) ---
+let ytPlayer = null;
+let ytReady = false;
+let usingYtFallback = false;
+let ytTimer = null;
+let pendingYtVideoId = null;
+
+function initYoutubeFallbackEngine() {
+  if (document.getElementById('ytHiddenContainer')) return;
+
+  const hiddenDiv = document.createElement('div');
+  hiddenDiv.id = 'ytHiddenContainer';
+  hiddenDiv.style.cssText =
+    'position:fixed;bottom:0;right:0;width:1px;height:1px;opacity:0.01;pointer-events:none;z-index:-1;overflow:hidden;';
+  const playerTarget = document.createElement('div');
+  playerTarget.id = 'ytHiddenPlayer';
+  hiddenDiv.appendChild(playerTarget);
+  document.body.appendChild(hiddenDiv);
+
+  const tag = document.createElement('script');
+  tag.src = 'https://www.youtube.com/iframe_api';
+  document.head.appendChild(tag);
+}
+
+window.onYouTubeIframeAPIReady = function () {
+  ytPlayer = new YT.Player('ytHiddenPlayer', {
+    height: '1',
+    width: '1',
+    playerVars: {
+      autoplay: 1,
+      controls: 0,
+      disablekb: 1,
+      fs: 0,
+      modestbranding: 1,
+      playsinline: 1,
+      rel: 0
+    },
+    events: {
+      onReady: () => {
+        ytReady = true;
+        ytPlayer.setVolume(Number(volumeBar.value) * 100);
+        if (pendingYtVideoId) {
+          const vid = pendingYtVideoId;
+          pendingYtVideoId = null;
+          playViaYoutubeFallback(vid);
+        }
+      },
+      onStateChange: (event) => {
+        if (!usingYtFallback) return;
+        if (event.data === YT.PlayerState.PLAYING) {
+          playBtn.textContent = '⏸️';
+          startYtProgressLoop();
+        } else if (event.data === YT.PlayerState.PAUSED) {
+          playBtn.textContent = '▶️';
+        } else if (event.data === YT.PlayerState.ENDED) {
+          stopYtProgressLoop();
+          nextTrack();
+        }
+      },
+      onError: () => {
+        if (usingYtFallback) {
+          nextTrack();
+        }
+      }
+    }
+  });
+};
+
+function startYtProgressLoop() {
+  stopYtProgressLoop();
+  ytTimer = setInterval(() => {
+    if (!usingYtFallback || !ytPlayer || !ytReady) return;
+    const cur = ytPlayer.getCurrentTime ? ytPlayer.getCurrentTime() : 0;
+    const dur = ytPlayer.getDuration ? ytPlayer.getDuration() : 0;
+    if (dur > 0) {
+      seekBar.value = (cur / dur) * 100;
+      currentTimeEl.textContent = formatTime(cur);
+      totalTimeEl.textContent = formatTime(dur);
+    }
+  }, 500);
+}
+
+function stopYtProgressLoop() {
+  if (ytTimer) {
+    clearInterval(ytTimer);
+    ytTimer = null;
+  }
+}
+
+function playViaYoutubeFallback(videoId) {
+  usingYtFallback = true;
+  audio.pause();
+  audio.removeAttribute('src');
+
+  if (!ytReady || !ytPlayer || typeof ytPlayer.loadVideoById !== 'function') {
+    pendingYtVideoId = videoId;
+    initYoutubeFallbackEngine();
+    return;
+  }
+
+  ytPlayer.setVolume(Number(volumeBar.value) * 100);
+  ytPlayer.loadVideoById(videoId);
+  ytPlayer.playVideo();
+}
+
+function stopYoutubeFallback() {
+  usingYtFallback = false;
+  stopYtProgressLoop();
+  if (ytReady && ytPlayer && typeof ytPlayer.stopVideo === 'function') {
+    ytPlayer.stopVideo();
+  }
+}
+
+initYoutubeFallbackEngine();
+
+// --- Autenticação ---
+
 function authHeaders(extra = {}) {
   const headers = { ...extra };
 
@@ -238,6 +355,7 @@ if (setupForm) {
 
 logoutBtn.addEventListener('click', () => {
   audio.pause();
+  stopYoutubeFallback();
 
   authToken = '';
   loggedEmail = '';
@@ -309,8 +427,7 @@ function renderResults(tracks) {
     const artistLink = card.querySelector('.artist-more-btn');
     artistLink.addEventListener('click', (event) => {
       event.stopPropagation();
-      audio.pause();
-      playBtn.textContent = '▶️';
+      pauseTrack();
     });
 
     resultsGrid.appendChild(card);
@@ -353,6 +470,7 @@ async function loadNextTrack(index = 0) {
     return;
   }
 
+  stopYoutubeFallback();
   retriedCurrentTrack = false;
   seekBar.value = 0;
   currentTimeEl.textContent = '0:00';
@@ -365,6 +483,17 @@ async function loadNextTrack(index = 0) {
     : '♪';
 
   playBtn.textContent = '⏳';
+
+  // Se estiver rodando na nuvem (ex: Render.com), usa direto o motor no navegador do usuário
+  // para evitar o bloqueio de IP de Data Center do YouTube
+  const isCloudHost =
+    window.location.hostname !== 'localhost' &&
+    window.location.hostname !== '127.0.0.1';
+
+  if (isCloudHost) {
+    playViaYoutubeFallback(track.id);
+    return;
+  }
 
   try {
     const audioUrl = await fetchTrack(track.id);
@@ -379,42 +508,58 @@ async function loadNextTrack(index = 0) {
 
     playBtn.textContent = '⏸️';
   } catch (error) {
-    console.error('Erro ao reproduzir áudio:', error);
-    playBtn.textContent = '▶️';
+    console.warn('Usando reprodução direta no navegador para esta faixa:', error);
+    playViaYoutubeFallback(track.id);
   }
 }
 
 audio.addEventListener('error', async () => {
+  if (usingYtFallback) return;
+
   const track = queue[currentIndex];
 
-  if (!track || retriedCurrentTrack) {
+  if (!track) {
     playBtn.textContent = '▶️';
     return;
   }
 
-  retriedCurrentTrack = true;
-  sessionUrlCache.delete(track.id);
+  if (!retriedCurrentTrack) {
+    retriedCurrentTrack = true;
+    sessionUrlCache.delete(track.id);
 
-  try {
-    const freshUrl = await fetchTrack(track.id, true);
+    try {
+      const freshUrl = await fetchTrack(track.id, true);
 
-    if (freshUrl) {
-      audio.src = freshUrl;
-      await audio.play();
-      playBtn.textContent = '⏸️';
+      if (freshUrl) {
+        audio.src = freshUrl;
+        await audio.play();
+        playBtn.textContent = '⏸️';
+        return;
+      }
+    } catch (error) {
+      // Se falhar no servidor, cai para o motor invisível do navegador
     }
-  } catch (error) {
-    console.error('Falha ao renovar o áudio:', error);
-    playBtn.textContent = '▶️';
   }
+
+  playViaYoutubeFallback(track.id);
 });
 
 function playTrack() {
+  if (usingYtFallback && ytReady && ytPlayer) {
+    ytPlayer.playVideo();
+    playBtn.textContent = '⏸️';
+    return;
+  }
   audio.play();
   playBtn.textContent = '⏸️';
 }
 
 function pauseTrack() {
+  if (usingYtFallback && ytReady && ytPlayer) {
+    ytPlayer.pauseVideo();
+    playBtn.textContent = '▶️';
+    return;
+  }
   audio.pause();
   playBtn.textContent = '▶️';
 }
@@ -438,7 +583,7 @@ function prevTrack() {
 }
 
 audio.addEventListener('timeupdate', () => {
-  if (audio.duration) {
+  if (!usingYtFallback && audio.duration) {
     seekBar.value = (audio.currentTime / audio.duration) * 100;
     currentTimeEl.textContent = formatTime(audio.currentTime);
     totalTimeEl.textContent = formatTime(audio.duration);
@@ -446,15 +591,30 @@ audio.addEventListener('timeupdate', () => {
 });
 
 seekBar.addEventListener('input', () => {
+  if (usingYtFallback && ytReady && ytPlayer && ytPlayer.getDuration) {
+    const dur = ytPlayer.getDuration();
+    if (dur > 0) {
+      ytPlayer.seekTo((Number(seekBar.value) / 100) * dur, true);
+    }
+    return;
+  }
   if (audio.duration) {
     audio.currentTime = (Number(seekBar.value) / 100) * audio.duration;
   }
 });
 
-audio.addEventListener('ended', nextTrack);
+audio.addEventListener('ended', () => {
+  if (!usingYtFallback) {
+    nextTrack();
+  }
+});
 
 volumeBar.addEventListener('input', () => {
-  audio.volume = Number(volumeBar.value);
+  const vol = Number(volumeBar.value);
+  audio.volume = vol;
+  if (ytReady && ytPlayer && typeof ytPlayer.setVolume === 'function') {
+    ytPlayer.setVolume(vol * 100);
+  }
 });
 
 async function searchTrack(query, autoPlay = false) {
@@ -512,7 +672,20 @@ searchForm.addEventListener('submit', (event) => {
 });
 
 playBtn.addEventListener('click', () => {
+  if (usingYtFallback && ytReady && ytPlayer) {
+    const state = ytPlayer.getPlayerState();
+    if (state === YT.PlayerState.PLAYING) {
+      pauseTrack();
+    } else {
+      playTrack();
+    }
+    return;
+  }
+
   if (!audio.src) {
+    if (queue.length > 0) {
+      loadNextTrack(currentIndex);
+    }
     return;
   }
 
