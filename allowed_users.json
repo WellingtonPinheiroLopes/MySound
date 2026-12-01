@@ -2,11 +2,11 @@
   "users": [
     {
       "username": "Wellington",
-      "password_hash": "102034"
-    } , 
+      "password": "102034"
+    },
     {
       "username": "Josiany",
-      "password_hash": "10234"
+      "password": "102034"
     }
   ]
 }

@@ -148,6 +148,12 @@ def save_users(users: list[dict]) -> None:
     for user in users[:MAX_USERS]:
         username = user.get("username")
         password_hash = user.get("password_hash")
+        plain_password = user.get("password")
+
+        if not password_hash and plain_password is not None:
+            password_hash = hash_password(str(plain_password))
+            user["password_hash"] = password_hash
+            user.pop("password", None)
 
         if username and password_hash:
             safe_users.append({
@@ -333,10 +339,10 @@ async def setup_initial_user(payload: CredentialsRequest):
     login = get_payload_login(payload)
     password = get_payload_password(payload)
 
-    if not login or "@" not in login:
+    if not login:
         raise HTTPException(
             status_code=400,
-            detail="Informe um e-mail válido.",
+            detail="Informe um nome de usuário válido.",
         )
 
     if len(password) < 4:
@@ -351,7 +357,7 @@ async def setup_initial_user(payload: CredentialsRequest):
     ):
         raise HTTPException(
             status_code=400,
-            detail="Este acesso já está cadastrado.",
+            detail="Este usuário já está cadastrado.",
         )
 
     user = {
@@ -389,7 +395,7 @@ async def login(payload: CredentialsRequest):
     if not user or not user_password_matches(user, password):
         raise HTTPException(
             status_code=401,
-            detail="Login ou senha inválidos.",
+            detail="Nome de usuário ou senha inválidos.",
         )
 
     migrate_legacy_password(users, user)

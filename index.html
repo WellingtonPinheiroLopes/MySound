@@ -32,11 +32,11 @@
       <div class="auth-header">
         <h1>Entrar no Player</h1>
         <p class="auth-subtitle">
-          Ouça apenas a música, sem vídeos pesados nem anúncios. Informe seu login e senha para acessar.
+          Ouça apenas a música, sem vídeos pesados nem anúncios. Informe seu nome de usuário e senha para acessar.
         </p>
       </div>
 
-      <form id="loginForm" class="auth-box">
+      <form id="loginForm" class="auth-box" novalidate>
         <div class="auth-box-head">
           <span class="step-pill">LOGIN</span>
           <h2>Acessar sua conta</h2>
@@ -44,11 +44,12 @@
 
         <div class="setup-fields">
           <div class="field-group">
-            <label for="loginEmail">Login</label>
+            <label for="loginEmail">Nome de usuário</label>
             <input
               type="text"
               id="loginEmail"
-              placeholder="Digite seu usuário ou e-mail"
+              name="username"
+              placeholder="Digite seu nome (ex: wellington)"
               autocomplete="username"
               required
             />
@@ -59,6 +60,7 @@
             <input
               type="password"
               id="loginPassword"
+              name="password"
               placeholder="Digite sua senha"
               autocomplete="current-password"
               required
@@ -73,33 +75,39 @@
 
       <div id="initialSetupBox" class="auth-box hidden">
         <div class="auth-box-head">
-          <span class="step-pill step-pill-alt">PRIMEIRO ACESSO</span>
-          <h2>Criar conta principal</h2>
+          <span class="step-pill step-pill-alt">CADASTRO</span>
+          <h2>Criar primeiro acesso</h2>
         </div>
-        <p class="box-desc">
-          Nenhum usuário cadastrado ainda. Defina o e-mail e a senha de acesso exclusivo.
-        </p>
-        <form id="setupForm" class="setup-fields">
+        <p class="box-desc">Cadastre seu nome de usuário e senha para liberar o player.</p>
+
+        <form id="setupForm" class="setup-fields" novalidate>
           <div class="field-group">
-            <label for="setupEmail">Seu E-mail</label>
+            <label for="setupEmail">Nome de usuário</label>
             <input
-              type="email"
+              type="text"
               id="setupEmail"
-              placeholder="exemplo@email.com"
+              name="username"
+              placeholder="Escolha seu nome (ex: wellington)"
+              autocomplete="username"
               required
             />
           </div>
+
           <div class="field-group">
-            <label for="setupPassword">Crie uma Senha</label>
+            <label for="setupPassword">Senha</label>
             <input
               type="password"
               id="setupPassword"
-              placeholder="Mínimo de 4 caracteres"
+              name="password"
+              placeholder="Crie uma senha"
+              autocomplete="new-password"
               required
             />
           </div>
-          <button type="submit" class="secondary-btn">Salvar e Entrar</button>
+
+          <button type="submit" class="secondary-btn">Criar acesso</button>
         </form>
+
         <p id="setupStatus" class="status-msg"></p>
       </div>
 
@@ -116,22 +124,23 @@
         <span class="brand-badge">♪</span>
         <div class="brand-copy">
           <span class="brand-title">MySound</span>
+          <span class="brand-sub">Estúdio de Áudio Pessoal</span>
         </div>
       </div>
 
-      <form id="searchForm" class="search-box">
+      <form class="search-box" id="searchForm">
         <input
           type="text"
           id="searchInput"
           placeholder="Buscar música, cantor ou dupla..."
-          required
+          autocomplete="off"
         />
         <button type="submit">Buscar</button>
       </form>
 
       <div class="header-right">
         <span class="user-chip" id="loggedUserEmail"></span>
-        <button type="button" id="logoutBtn" class="ghost-btn">Sair</button>
+        <button type="button" class="ghost-btn" id="logoutBtn">Sair</button>
         <span class="meta-pill">~96 kbps</span>
       </div>
     </header>
