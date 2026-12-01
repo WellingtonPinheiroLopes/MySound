@@ -1,7 +1,7 @@
 {
   "name": "MySound - Estúdio de Áudio Pessoal",
   "short_name": "MySound",
-  "description": "Player de música leve e sem anúncios",
+  "description": "Player de música leve e contínuo em segundo plano",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
@@ -16,16 +16,16 @@
       "purpose": "any maskable"
     },
     {
-      "src": "/icon-192.png",
+      "src": "/icon.svg",
       "sizes": "192x192",
       "type": "image/svg+xml",
       "purpose": "any"
     },
     {
-      "src": "/icon-512.png",
+      "src": "/icon.svg",
       "sizes": "512x512",
       "type": "image/svg+xml",
-      "purpose": "any maskable"
+      "purpose": "any"
     }
   ]
 }

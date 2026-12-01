@@ -24,8 +24,18 @@
         </div>
       </div>
 
+      <form class="search-box" id="artistSearchForm">
+        <input
+          type="text"
+          id="artistSearchInput"
+          placeholder="Buscar 100 músicas de outro cantor/dupla..."
+          autocomplete="off"
+        />
+        <button type="submit">Buscar 100</button>
+      </form>
+
       <div class="header-right">
-        <a href="/" class="ghost-btn" style="text-decoration: none;">← Voltar para Busca</a>
+        <a href="/" class="ghost-btn" style="text-decoration: none;">← Voltar</a>
         <span class="user-chip" id="artistLoggedUser"></span>
         <span class="meta-pill">~96 kbps</span>
       </div>
@@ -68,12 +78,12 @@
         <input type="range" id="volumeBar" min="0" max="1" step="0.01" value="1" />
       </div>
 
-      <audio id="audio" preload="auto" playsinline></audio>
+      <audio id="audio" preload="auto" playsinline crossorigin="anonymous"></audio>
     </footer>
   </div>
 
   <script>
-    // --- Proteção para Celular: Impede que o navegador pause ao minimizar ou bloquear a tela ---
+    // --- Proteção Completa de Segundo Plano para Celular ---
     (function enableBackgroundAudioProtection() {
       try {
         Object.defineProperty(document, 'hidden', {
@@ -96,26 +106,32 @@
         document.addEventListener('visibilitychange', blockVisibilityEvents, true);
         document.addEventListener('webkitvisibilitychange', blockVisibilityEvents, true);
         window.addEventListener('pagehide', blockVisibilityEvents, true);
+        window.addEventListener('blur', blockVisibilityEvents, true);
       } catch (err) {}
     })();
 
-    // Mantém o canal de som do celular acordado sem conflitar com o player
     let bgAudioCtx = null;
-    function keepMobileAudioChannelAwake() {
+    let wakeLockSentinel = null;
+
+    async function keepMobileAudioChannelAwake() {
       try {
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
-        if (!AudioCtx) return;
-        if (!bgAudioCtx) {
-          bgAudioCtx = new AudioCtx();
-          const osc = bgAudioCtx.createOscillator();
-          const gain = bgAudioCtx.createGain();
-          gain.gain.value = 0.0001; // Inaudível
-          osc.connect(gain);
-          gain.connect(bgAudioCtx.destination);
-          osc.start();
+        if (AudioCtx) {
+          if (!bgAudioCtx) {
+            bgAudioCtx = new AudioCtx();
+            const osc = bgAudioCtx.createOscillator();
+            const gain = bgAudioCtx.createGain();
+            gain.gain.value = 0.0001;
+            osc.connect(gain);
+            gain.connect(bgAudioCtx.destination);
+            osc.start();
+          }
+          if (bgAudioCtx.state === 'suspended') {
+            await bgAudioCtx.resume();
+          }
         }
-        if (bgAudioCtx.state === 'suspended') {
-          bgAudioCtx.resume();
+        if ('wakeLock' in navigator && !wakeLockSentinel) {
+          wakeLockSentinel = await navigator.wakeLock.request('screen').catch(() => null);
         }
       } catch (e) {}
     }
@@ -127,6 +143,8 @@
     const seekBar = document.getElementById('seekBar');
     const volumeBar = document.getElementById('volumeBar');
 
+    const artistSearchForm = document.getElementById('artistSearchForm');
+    const artistSearchInput = document.getElementById('artistSearchInput');
     const resultsGrid = document.getElementById('artistResultsGrid');
     const sectionTitle = document.getElementById('artistSectionTitle');
     const pageArtistTitle = document.getElementById('pageArtistTitle');
@@ -159,7 +177,6 @@
     let userPausedManually = false;
     const sessionUrlCache = new Map();
 
-    // --- Controles na Tela de Bloqueio do Celular ---
     function updateLockScreenControls(track, isPlaying = true) {
       if (!('mediaSession' in navigator) || !track) return;
       try {
@@ -195,7 +212,7 @@
       } catch (e) {}
     }
 
-    // --- Motor Invisível para Nuvem/Render (Idêntico ao seu código antigo que funciona) ---
+    // --- Motor Invisível de Contingência (Só entra se o áudio nativo falhar) ---
     let ytPlayer = null;
     let ytReady = false;
     let usingYtFallback = false;
@@ -256,7 +273,7 @@
                   if (!userPausedManually && usingYtFallback && ytReady && ytPlayer) {
                     ytPlayer.playVideo();
                   }
-                }, 200);
+                }, 150);
                 return;
               }
               playBtn.textContent = '▶️';
@@ -434,20 +451,13 @@
       playBtn.textContent = '⏳';
       updateLockScreenControls(track, true);
 
-      const isCloudHost =
-        window.location.hostname !== 'localhost' &&
-        window.location.hostname !== '127.0.0.1';
-
-      if (isCloudHost) {
-        playViaYoutubeFallback(track.id);
-        return;
-      }
-
+      // SEMPRE tenta o <audio> nativo primeiro (mesmo no Render), pois o <audio> nativo
+      // NÃO para quando minimiza o navegador ou bloqueia a tela do celular!
       try {
         const audioUrl = await fetchTrack(track.id);
 
         if (!audioUrl) {
-          throw new Error('O servidor não retornou o endereço do áudio.');
+          throw new Error('Sem stream direto');
         }
 
         audio.src = audioUrl;
@@ -455,10 +465,23 @@
         await audio.play();
 
         playBtn.textContent = '⏸️';
+        keepMobileAudioChannelAwake();
+        updateLockScreenControls(track, true);
       } catch (error) {
         playViaYoutubeFallback(track.id);
       }
     }
+
+    audio.addEventListener('pause', () => {
+      if (usingYtFallback) return;
+      if (!userPausedManually && !audio.ended && audio.src) {
+        setTimeout(() => {
+          if (!userPausedManually && audio.paused && !audio.ended) {
+            audio.play().catch(() => {});
+          }
+        }, 150);
+      }
+    });
 
     audio.addEventListener('error', async () => {
       if (usingYtFallback) return;
@@ -572,14 +595,19 @@
     prevBtn.addEventListener('click', prevTrack);
     nextBtn.addEventListener('click', nextTrack);
 
-    async function loadArtist100Songs() {
+    async function loadArtist100Songs(customArtist = '') {
       const params = new URLSearchParams(window.location.search);
-      const artistName = (params.get('cantor') || '').trim();
+      const artistName = (customArtist || params.get('cantor') || '').trim();
 
       if (!artistName) {
-        sectionTitle.textContent = 'Nenhum artista selecionado.';
+        sectionTitle.textContent = 'Digite o nome de um cantor ou dupla acima para buscar 100 músicas.';
         return;
       }
+
+      // Atualiza a URL sem recarregar a página quando buscar outro cantor
+      const newUrl = `${window.location.pathname}?cantor=${encodeURIComponent(artistName)}`;
+      window.history.replaceState({}, '', newUrl);
+      artistSearchInput.value = artistName;
 
       document.title = `100 Músicas de ${artistName} - MySound`;
       pageArtistTitle.textContent = artistName;
@@ -609,7 +637,7 @@
         queue = data.tracks || [];
         currentIndex = 0;
 
-        sectionTitle.textContent = `${queue.length} músicas exclusivas de "${artistName}"`;
+        sectionTitle.textContent = `${queue.length} músicas encontradas de "${artistName}"`;
         renderArtistTracks(queue);
 
         if (queue.length > 0) {
@@ -621,6 +649,16 @@
         resultsGrid.innerHTML = '<p style="color: #94a3b8;">Tente atualizar a página em alguns instantes.</p>';
       }
     }
+
+    // Permite buscar 100 músicas de outro cantor diretamente dentro de artista.html
+    artistSearchForm.addEventListener('submit', (event) => {
+      event.preventDefault();
+      const query = artistSearchInput.value.trim();
+      if (query) {
+        keepMobileAudioChannelAwake();
+        loadArtist100Songs(query);
+      }
+    });
 
     loadArtist100Songs();
   </script>

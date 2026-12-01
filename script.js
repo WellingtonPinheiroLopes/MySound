@@ -1,23 +1,17 @@
-// --- 1. Proteção para Celular: Continuar Tocando com Tela Minimizada ou Bloqueada ---
+// --- Proteção para Celular: Impede que o navegador pause ao minimizar ou bloquear a tela ---
 (function enableBackgroundAudioProtection() {
   try {
     Object.defineProperty(document, 'hidden', {
       configurable: true,
-      get: function () {
-        return false;
-      }
+      get: function () { return false; }
     });
     Object.defineProperty(document, 'visibilityState', {
       configurable: true,
-      get: function () {
-        return 'visible';
-      }
+      get: function () { return 'visible'; }
     });
     Object.defineProperty(document, 'webkitHidden', {
       configurable: true,
-      get: function () {
-        return false;
-      }
+      get: function () { return false; }
     });
 
     const blockVisibilityEvents = (event) => {
@@ -28,67 +22,35 @@
     document.addEventListener('webkitvisibilitychange', blockVisibilityEvents, true);
     window.addEventListener('pagehide', blockVisibilityEvents, true);
     window.addEventListener('blur', blockVisibilityEvents, true);
-  } catch (err) {
-    console.warn('Aviso ao configurar proteção de segundo plano:', err);
-  }
+  } catch (err) {}
 })();
 
-// Gerador de áudio silencioso contínuo (WAV em memória) para segurar o canal de mídia do Android/iPhone ativo
-function createSilentKeepAliveWavUrl() {
-  const sampleRate = 8000;
-  const numSamples = sampleRate * 2; // 2 segundos em loop
-  const buffer = new ArrayBuffer(44 + numSamples * 2);
-  const view = new DataView(buffer);
-
-  function writeString(offset, str) {
-    for (let i = 0; i < str.length; i++) {
-      view.setUint8(offset + i, str.charCodeAt(i));
-    }
-  }
-
-  writeString(0, 'RIFF');
-  view.setUint32(4, 36 + numSamples * 2, true);
-  writeString(8, 'WAVE');
-  writeString(12, 'fmt ');
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
-  view.setUint16(22, 1, true);
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * 2, true);
-  view.setUint16(32, 2, true);
-  view.setUint16(34, 16, true);
-  writeString(36, 'data');
-  view.setUint32(40, numSamples * 2, true);
-
-  const blob = new Blob([buffer], { type: 'audio/wav' });
-  return URL.createObjectURL(blob);
-}
-
-const silentAudioUrl = createSilentKeepAliveWavUrl();
-const keepAliveAudio = new Audio(silentAudioUrl);
-keepAliveAudio.loop = true;
-keepAliveAudio.volume = 0.01;
-keepAliveAudio.setAttribute('playsinline', '');
-
+let bgAudioCtx = null;
 let wakeLockSentinel = null;
-async function requestScreenWakeLock() {
-  if ('wakeLock' in navigator) {
-    try {
-      wakeLockSentinel = await navigator.wakeLock.request('screen');
-    } catch (e) {}
-  }
+
+async function keepMobileAudioChannelAwake() {
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (AudioCtx) {
+      if (!bgAudioCtx) {
+        bgAudioCtx = new AudioCtx();
+        const osc = bgAudioCtx.createOscillator();
+        const gain = bgAudioCtx.createGain();
+        gain.gain.value = 0.0001;
+        osc.connect(gain);
+        gain.connect(bgAudioCtx.destination);
+        osc.start();
+      }
+      if (bgAudioCtx.state === 'suspended') {
+        await bgAudioCtx.resume();
+      }
+    }
+    if ('wakeLock' in navigator && !wakeLockSentinel) {
+      wakeLockSentinel = await navigator.wakeLock.request('screen').catch(() => null);
+    }
+  } catch (e) {}
 }
 
-function startMobileKeepAlive() {
-  keepAliveAudio.play().catch(() => {});
-  requestScreenWakeLock();
-}
-
-function stopMobileKeepAlive() {
-  keepAliveAudio.pause();
-}
-
-// --- Elementos da Página ---
 const authGate = document.getElementById('authGate');
 const appShell = document.getElementById('appShell');
 const loginForm = document.getElementById('loginForm');
@@ -142,14 +104,12 @@ let queue = [];
 let currentIndex = 0;
 let retriedCurrentTrack = false;
 let initialSearchDone = false;
-let userIntendsToPlay = false;
+let userPausedManually = false;
 
 const sessionUrlCache = new Map();
 
-// --- Controles na Tela de Bloqueio do Celular (MediaSession API) ---
-function updateMobileLockScreen(track, isPlaying = true) {
+function updateLockScreenControls(track, isPlaying = true) {
   if (!('mediaSession' in navigator) || !track) return;
-
   try {
     navigator.mediaSession.metadata = new MediaMetadata({
       title: track.title || 'MySound',
@@ -159,25 +119,15 @@ function updateMobileLockScreen(track, isPlaying = true) {
         ? [{ src: track.thumbnail, sizes: '512x512', type: 'image/jpeg' }]
         : [{ src: '/icon.svg', sizes: '512x512', type: 'image/svg+xml' }]
     });
-
     navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
-
-    navigator.mediaSession.setActionHandler('play', () => {
-      playTrack();
-    });
-    navigator.mediaSession.setActionHandler('pause', () => {
-      pauseTrack();
-    });
-    navigator.mediaSession.setActionHandler('previoustrack', () => {
-      prevTrack();
-    });
-    navigator.mediaSession.setActionHandler('nexttrack', () => {
-      nextTrack();
-    });
+    navigator.mediaSession.setActionHandler('play', playTrack);
+    navigator.mediaSession.setActionHandler('pause', pauseTrack);
+    navigator.mediaSession.setActionHandler('previoustrack', prevTrack);
+    navigator.mediaSession.setActionHandler('nexttrack', nextTrack);
   } catch (e) {}
 }
 
-// --- Motor de Áudio Invisível (Fallback Automático para Render/Nuvem sem Login) ---
+// --- Motor de Contingência (Só entra se o stream nativo não responder) ---
 let ytPlayer = null;
 let ytReady = false;
 let usingYtFallback = false;
@@ -227,26 +177,22 @@ window.onYouTubeIframeAPIReady = function () {
       onStateChange: (event) => {
         if (!usingYtFallback) return;
         const track = queue[currentIndex];
-
         if (event.data === YT.PlayerState.PLAYING) {
           playBtn.textContent = '⏸️';
-          startMobileKeepAlive();
-          updateMobileLockScreen(track, true);
+          keepMobileAudioChannelAwake();
+          updateLockScreenControls(track, true);
           startYtProgressLoop();
         } else if (event.data === YT.PlayerState.PAUSED) {
-          // Se o sistema operacional do celular tentou pausar ao minimizar/bloquear a tela,
-          // mas o usuário NÃO clicou em pause, retoma imediatamente!
-          if (userIntendsToPlay) {
+          if (!userPausedManually) {
             setTimeout(() => {
-              if (userIntendsToPlay && usingYtFallback && ytPlayer && ytReady) {
+              if (!userPausedManually && usingYtFallback && ytReady && ytPlayer) {
                 ytPlayer.playVideo();
               }
             }, 150);
             return;
           }
           playBtn.textContent = '▶️';
-          stopMobileKeepAlive();
-          updateMobileLockScreen(track, false);
+          updateLockScreenControls(track, false);
         } else if (event.data === YT.PlayerState.ENDED) {
           stopYtProgressLoop();
           nextTrack();
@@ -265,16 +211,6 @@ function startYtProgressLoop() {
   stopYtProgressLoop();
   ytTimer = setInterval(() => {
     if (!usingYtFallback || !ytPlayer || !ytReady) return;
-
-    // Garantia extra: se o usuário quer tocar e o celular pausou em background, força o play
-    if (
-      userIntendsToPlay &&
-      typeof ytPlayer.getPlayerState === 'function' &&
-      ytPlayer.getPlayerState() === YT.PlayerState.PAUSED
-    ) {
-      ytPlayer.playVideo();
-    }
-
     const cur = ytPlayer.getCurrentTime ? ytPlayer.getCurrentTime() : 0;
     const dur = ytPlayer.getDuration ? ytPlayer.getDuration() : 0;
     if (dur > 0) {
@@ -294,10 +230,9 @@ function stopYtProgressLoop() {
 
 function playViaYoutubeFallback(videoId) {
   usingYtFallback = true;
-  userIntendsToPlay = true;
+  userPausedManually = false;
   audio.pause();
   audio.removeAttribute('src');
-  startMobileKeepAlive();
 
   if (!ytReady || !ytPlayer || typeof ytPlayer.loadVideoById !== 'function') {
     pendingYtVideoId = videoId;
@@ -505,10 +440,9 @@ if (setupForm) {
 }
 
 logoutBtn.addEventListener('click', () => {
-  userIntendsToPlay = false;
+  userPausedManually = true;
   audio.pause();
   stopYoutubeFallback();
-  stopMobileKeepAlive();
 
   authToken = '';
   loggedEmail = '';
@@ -535,7 +469,7 @@ function formatTime(seconds) {
   return `${minutes}:${remainingSeconds < 10 ? '0' : ''}${remainingSeconds}`;
 }
 
-function renderResults(tracks) {
+function renderResults(tracks, searchedQuery = '') {
   resultsGrid.innerHTML = '';
 
   if (!tracks || tracks.length === 0) {
@@ -556,7 +490,9 @@ function renderResults(tracks) {
       ? `<img src="${track.thumbnail}" alt="${title}" loading="lazy">`
       : '<div class="thumb-placeholder">♪</div>';
 
+    const targetArtist = searchedQuery || artist;
     const artistUrl = `/artista.html?cantor=${encodeURIComponent(artist)}`;
+    const queryUrl = `/artista.html?cantor=${encodeURIComponent(targetArtist)}`;
 
     card.innerHTML = `
       <div class="thumb-wrapper">
@@ -569,18 +505,27 @@ function renderResults(tracks) {
         <a href="${artistUrl}" target="_blank" class="artist-more-btn" style="display: inline-block; text-decoration: none;">
           Abrir 100 músicas de ${artist}
         </a>
+        ${
+          searchedQuery && searchedQuery.toLowerCase() !== artist.toLowerCase()
+            ? `<a href="${queryUrl}" target="_blank" class="artist-more-btn" style="display: inline-block; text-decoration: none; margin-top: 6px;">
+                Abrir 100 de "${searchedQuery}"
+              </a>`
+            : ''
+        }
       </div>
     `;
 
     card.addEventListener('click', () => {
       currentIndex = index;
+      keepMobileAudioChannelAwake();
       loadNextTrack(currentIndex);
     });
 
-    const artistLink = card.querySelector('.artist-more-btn');
-    artistLink.addEventListener('click', (event) => {
-      event.stopPropagation();
-      pauseTrack();
+    card.querySelectorAll('.artist-more-btn').forEach((btn) => {
+      btn.addEventListener('click', (event) => {
+        event.stopPropagation();
+        pauseTrack();
+      });
     });
 
     resultsGrid.appendChild(card);
@@ -623,7 +568,7 @@ async function loadNextTrack(index = 0) {
     return;
   }
 
-  userIntendsToPlay = true;
+  userPausedManually = false;
   stopYoutubeFallback();
   retriedCurrentTrack = false;
   seekBar.value = 0;
@@ -637,18 +582,9 @@ async function loadNextTrack(index = 0) {
     : '♪';
 
   playBtn.textContent = '⏳';
-  updateMobileLockScreen(track, true);
-  startMobileKeepAlive();
+  updateLockScreenControls(track, true);
 
-  const isCloudHost =
-    window.location.hostname !== 'localhost' &&
-    window.location.hostname !== '127.0.0.1';
-
-  if (isCloudHost) {
-    playViaYoutubeFallback(track.id);
-    return;
-  }
-
+  // Tenta sempre o <audio> nativo primeiro para continuar tocando com tela minimizada/bloqueada no celular
   try {
     const audioUrl = await fetchTrack(track.id);
 
@@ -661,10 +597,23 @@ async function loadNextTrack(index = 0) {
     await audio.play();
 
     playBtn.textContent = '⏸️';
+    keepMobileAudioChannelAwake();
+    updateLockScreenControls(track, true);
   } catch (error) {
     playViaYoutubeFallback(track.id);
   }
 }
+
+audio.addEventListener('pause', () => {
+  if (usingYtFallback) return;
+  if (!userPausedManually && !audio.ended && audio.src) {
+    setTimeout(() => {
+      if (!userPausedManually && audio.paused && !audio.ended) {
+        audio.play().catch(() => {});
+      }
+    }, 150);
+  }
+});
 
 audio.addEventListener('error', async () => {
   if (usingYtFallback) return;
@@ -696,11 +645,9 @@ audio.addEventListener('error', async () => {
 });
 
 function playTrack() {
-  userIntendsToPlay = true;
-  startMobileKeepAlive();
-  const track = queue[currentIndex];
-  updateMobileLockScreen(track, true);
-
+  userPausedManually = false;
+  keepMobileAudioChannelAwake();
+  updateLockScreenControls(queue[currentIndex], true);
   if (usingYtFallback && ytReady && ytPlayer) {
     ytPlayer.playVideo();
     playBtn.textContent = '⏸️';
@@ -711,11 +658,8 @@ function playTrack() {
 }
 
 function pauseTrack() {
-  userIntendsToPlay = false;
-  stopMobileKeepAlive();
-  const track = queue[currentIndex];
-  updateMobileLockScreen(track, false);
-
+  userPausedManually = true;
+  updateLockScreenControls(queue[currentIndex], false);
   if (usingYtFallback && ytReady && ytPlayer) {
     ytPlayer.pauseVideo();
     playBtn.textContent = '▶️';
@@ -807,9 +751,10 @@ async function searchTrack(query, autoPlay = false) {
     queue = data.tracks || [];
     currentIndex = 0;
 
-    sectionTitle.textContent = `${queue.length} intérpretes encontrados para "${query}"`;
+    const directArtistUrl = `/artista.html?cantor=${encodeURIComponent(query)}`;
+    sectionTitle.innerHTML = `${queue.length} resultados para "${query}" &nbsp;•&nbsp; <a href="${directArtistUrl}" target="_blank" style="color: #60a5fa; text-decoration: underline; font-size: 0.95rem;">Abrir 100 músicas de "${query}" →</a>`;
 
-    renderResults(queue);
+    renderResults(queue, query);
 
     if (autoPlay && queue.length > 0) {
       loadNextTrack(0);
@@ -833,8 +778,10 @@ searchForm.addEventListener('submit', (event) => {
 });
 
 playBtn.addEventListener('click', () => {
+  keepMobileAudioChannelAwake();
   if (usingYtFallback && ytReady && ytPlayer) {
-    if (userIntendsToPlay) {
+    const state = ytPlayer.getPlayerState();
+    if (state === YT.PlayerState.PLAYING) {
       pauseTrack();
     } else {
       playTrack();

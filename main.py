@@ -6,6 +6,7 @@ import re
 import secrets
 import time
 import unicodedata
+import urllib.request
 
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse, Response
@@ -19,27 +20,27 @@ app = FastAPI()
 USERS_FILE = "allowed_users.json"
 MAX_USERS = 2
 SESSION_TTL_SECONDS = 86400 * 7
-CACHE_TTL_SECONDS = 240
+CACHE_TTL_SECONDS = 600
 
 cache = {}
 sessions = {}
 
-APP_ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
-  <defs>
-    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#07090d"/>
-      <stop offset="50%" stop-color="#111827"/>
-      <stop offset="100%" stop-color="#0f172a"/>
-    </linearGradient>
-    <linearGradient id="badge" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#3b82f6"/>
-      <stop offset="100%" stop-color="#10b981"/>
-    </linearGradient>
-  </defs>
-  <rect width="512" height="512" rx="115" fill="url(#bg)"/>
-  <circle cx="256" cy="256" r="176" fill="url(#badge)"/>
-  <text x="256" y="325" font-family="Segoe UI, Arial, sans-serif" font-size="210" font-weight="bold" fill="#ffffff" text-anchor="middle">♪</text>
-</svg>"""
+# Instâncias públicas de áudio direto (sem login no YouTube) para tocar em 2º plano no celular
+PIPED_INSTANCES = [
+    "https://pipedapi.kavin.rocks",
+    "https://pipedapi.tokhmi.xyz",
+    "https://pipedapi.moomoo.me",
+    "https://pipedapi.syncpundit.io",
+    "https://api.piped.projectsegfau.lt",
+]
+
+INVIDIOUS_INSTANCES = [
+    "https://inv.tux.pizza",
+    "https://invidious.nerdvpn.de",
+    "https://invidious.jing.rocks",
+    "https://iv.datura.network",
+]
+
 
 class CredentialsRequest(BaseModel):
     email: str | None = None
@@ -49,9 +50,11 @@ class CredentialsRequest(BaseModel):
     password: str
     senha: str | None = None
 
+
 class SearchRequest(BaseModel):
     query: str
     artist_search: bool = False
+
 
 def hash_password(password: str, salt: str | None = None) -> str:
     salt_hex = salt or secrets.token_hex(16)
@@ -62,6 +65,7 @@ def hash_password(password: str, salt: str | None = None) -> str:
         120_000,
     )
     return f"{salt_hex}${digest.hex()}"
+
 
 def verify_password(password: str, stored_hash: str) -> bool:
     if not stored_hash or "$" not in stored_hash:
@@ -77,6 +81,7 @@ def verify_password(password: str, stored_hash: str) -> bool:
 
     return hmac.compare_digest(digest.hex(), expected_hex)
 
+
 def get_payload_login(payload: CredentialsRequest) -> str:
     return (
         payload.username
@@ -86,10 +91,12 @@ def get_payload_login(payload: CredentialsRequest) -> str:
         or ""
     ).strip()
 
+
 def get_payload_password(payload: CredentialsRequest) -> str:
     if payload.password:
         return payload.password
     return payload.senha or ""
+
 
 def get_user_login(user: dict) -> str:
     return str(
@@ -101,8 +108,10 @@ def get_user_login(user: dict) -> str:
         or ""
     ).strip()
 
+
 def normalize_login(value: str) -> str:
     return (value or "").strip().casefold()
+
 
 def load_users() -> list[dict]:
     if not os.path.exists(USERS_FILE):
@@ -149,6 +158,7 @@ def load_users() -> list[dict]:
 
     return users
 
+
 def save_users(users: list[dict]) -> None:
     safe_users = []
 
@@ -170,6 +180,7 @@ def save_users(users: list[dict]) -> None:
             ensure_ascii=False,
         )
 
+
 def create_session(username: str) -> str:
     token = secrets.token_urlsafe(32)
     sessions[token] = {
@@ -177,6 +188,7 @@ def create_session(username: str) -> str:
         "expires_at": time.time() + SESSION_TTL_SECONDS,
     }
     return token
+
 
 def require_authorized_user(authorization: str | None) -> str:
     if not authorization or not authorization.startswith("Bearer "):
@@ -203,6 +215,7 @@ def require_authorized_user(authorization: str | None) -> str:
 
     return session["username"]
 
+
 def user_password_matches(user: dict, password: str) -> bool:
     if user.get("password_hash"):
         return verify_password(password, user["password_hash"])
@@ -214,10 +227,12 @@ def user_password_matches(user: dict, password: str) -> bool:
         and hmac.compare_digest(password, str(plain_password))
     )
 
+
 def migrate_legacy_password(users: list[dict], user: dict) -> None:
     if "password" in user:
         user["password_hash"] = hash_password(user.pop("password"))
         save_users(users)
+
 
 def normalize_search_text(value: str) -> str:
     decomposed = unicodedata.normalize("NFKD", value or "")
@@ -227,40 +242,6 @@ def normalize_search_text(value: str) -> str:
     )
     return re.sub(r"[^a-z0-9]+", " ", without_marks.lower()).strip()
 
-def clean_channel_name(creator: str) -> str:
-    if not creator:
-        return "Artista"
-    cleaned = re.sub(r"\s*-\s*Topic$", "", creator, flags=re.IGNORECASE)
-    cleaned = re.sub(r"VEVO$", "", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"\s*Oficial$", "", cleaned, flags=re.IGNORECASE)
-    return cleaned.strip() or creator.strip()
-
-def extract_artist_name(title: str, creator: str, search_query: str = "") -> str:
-    cleaned_creator = clean_channel_name(creator)
-
-    if " - " in title:
-        parts = [p.strip() for p in title.split(" - ", 1)]
-        left_part, right_part = parts[0], parts[1]
-
-        left_clean = re.sub(r"\s*[|$|$$].*?[$|$$|]", "", left_part).strip()
-        right_clean = re.sub(r"\s*[|$|$$].*?[$|$$|]", "", right_part).strip()
-
-        norm_query = normalize_search_text(search_query)
-        norm_left = normalize_search_text(left_clean)
-        norm_right = normalize_search_text(right_clean)
-
-        if norm_query and norm_query in norm_right and norm_query not in norm_left:
-            if 2 <= len(left_clean) <= 45:
-                return left_clean
-
-        if norm_query and norm_query in norm_left and norm_query not in norm_right:
-            if 2 <= len(right_clean) <= 45:
-                return right_clean
-
-        if 2 <= len(left_clean) <= 45:
-            return left_clean
-
-    return cleaned_creator
 
 def matches_artist(artist: str, title: str, creator: str) -> bool:
     artist_text = normalize_search_text(artist)
@@ -272,14 +253,26 @@ def matches_artist(artist: str, title: str, creator: str) -> bool:
     if artist_text in result_text:
         return True
 
+    # Ignora conectivos curtos ("e", "de", "do") e aceita correspondência parcial para erros de digitação (ex: "fed fabricio")
+    stop_words = {"e", "de", "do", "da", "dos", "das", "o", "a", "os", "as"}
     artist_terms = [
         term for term in artist_text.split()
-        if len(term) > 1
+        if len(term) > 1 and term not in stop_words
     ]
 
-    return bool(artist_terms) and all(
-        term in result_text for term in artist_terms
-    )
+    if not artist_terms:
+        return True
+
+    if all(term in result_text for term in artist_terms):
+        return True
+
+    # Se tiver pelo menos um termo principal forte (>= 4 letras, ex: "fabricio") no resultado da busca específica
+    strong_terms = [term for term in artist_terms if len(term) >= 4]
+    if strong_terms and any(term in result_text for term in strong_terms):
+        return True
+
+    return False
+
 
 def format_duration(seconds):
     if not seconds:
@@ -289,6 +282,7 @@ def format_duration(seconds):
     secs = int(seconds) % 60
 
     return f"{mins}:{secs:02d}"
+
 
 def pick_light_audio_url(info: dict) -> str:
     formats = info.get("formats") or []
@@ -321,26 +315,74 @@ def pick_light_audio_url(info: dict) -> str:
         detail="Stream de áudio não encontrado",
     )
 
+
+def fetch_cloud_audio_fallback(track_id: str) -> str | None:
+    """Busca URL de áudio direto em APIs públicas para tocar em <audio> nativo no celular com tela bloqueada."""
+    headers = {"User-Agent": "Mozilla/5.0"}
+
+    for base_url in PIPED_INSTANCES:
+        try:
+            req = urllib.request.Request(
+                f"{base_url}/streams/{track_id}",
+                headers=headers,
+            )
+            with urllib.request.urlopen(req, timeout=4) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                streams = data.get("audioStreams") or []
+                valid = [s for s in streams if s.get("url")]
+                if valid:
+                    valid.sort(key=lambda x: x.get("bitrate") or 999999)
+                    return valid[0]["url"]
+        except Exception:
+            continue
+
+    for base_url in INVIDIOUS_INSTANCES:
+        try:
+            req = urllib.request.Request(
+                f"{base_url}/api/v1/videos/{track_id}",
+                headers=headers,
+            )
+            with urllib.request.urlopen(req, timeout=4) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                streams = data.get("adaptiveFormats") or []
+                audio_streams = [
+                    s for s in streams
+                    if str(s.get("type", "")).startswith("audio/") and s.get("url")
+                ]
+                if audio_streams:
+                    return audio_streams[0]["url"]
+        except Exception:
+            continue
+
+    return None
+
+
+@app.get("/icon.svg")
+async def serve_app_icon():
+    svg_content = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+      <defs>
+        <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stop-color="#3b82f6"/>
+          <stop offset="100%" stop-color="#10b981"/>
+        </linearGradient>
+      </defs>
+      <rect width="512" height="512" rx="115" fill="url(#bg)"/>
+      <circle cx="256" cy="256" r="190" fill="rgba(7,9,13,0.22)"/>
+      <path d="M336 128v178.5c0 33.4-29.5 60.5-66 60.5s-66-27.1-66-60.5 29.5-60.5 66-60.5c14.8 0 28.5 4.5 39.5 12V176l-112 32v130.5c0 33.4-29.5 60.5-66 60.5s-66-27.1-66-60.5 29.5-60.5 66-60.5c14.8 0 28.5 4.5 39.5 12V162c0-12.2 8.2-22.9 20-26.2l116-33c16.8-4.8 39 7.8 39 25.2z" fill="#ffffff"/>
+    </svg>"""
+    return Response(content=svg_content, media_type="image/svg+xml")
+
+
 @app.get("/")
 async def serve_index():
     return FileResponse("index.html")
 
-@app.get("/artista.html")
-async def serve_artist_page():
-    return FileResponse("artista.html")
-
-@app.get("/icon.svg")
-@app.get("/icon-192.png")
-@app.get("/icon-512.png")
-@app.get("/apple-touch-icon.png")
-@app.get("/favicon.ico")
-async def serve_app_icon():
-    return Response(content=APP_ICON_SVG, media_type="image/svg+xml")
 
 @app.get("/api/auth/status")
 async def auth_status():
     users = load_users()
     return {"has_users": len(users) > 0}
+
 
 @app.post("/api/auth/setup")
 async def setup_initial_user(payload: CredentialsRequest):
@@ -392,6 +434,7 @@ async def setup_initial_user(payload: CredentialsRequest):
         "token": token,
     }
 
+
 @app.post("/api/auth/login")
 async def login(payload: CredentialsRequest):
     login_value = get_payload_login(payload)
@@ -423,6 +466,7 @@ async def login(payload: CredentialsRequest):
         "token": token,
     }
 
+
 @app.get("/api/tracks/{track_id}")
 async def get_track(
     track_id: str,
@@ -449,6 +493,11 @@ async def get_track(
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
+        "extractor_args": {
+            "youtube": {
+                "player_client": ["android", "ios", "web"]
+            }
+        },
     }
 
     try:
@@ -458,27 +507,30 @@ async def get_track(
                 download=False,
             )
 
-        if not info:
-            raise HTTPException(
-                status_code=404,
-                detail="Faixa não encontrada",
-            )
+        if info:
+            stream_url = pick_light_audio_url(info)
+            cache[track_id] = {
+                "url": stream_url,
+                "timestamp": now,
+            }
+            return {"url": stream_url}
+    except Exception:
+        pass
 
-        stream_url = pick_light_audio_url(info)
+    # Fallback de stream nativo para funcionar no Render e tocar com tela bloqueada no celular
+    fallback_url = fetch_cloud_audio_fallback(track_id)
+    if fallback_url:
         cache[track_id] = {
-            "url": stream_url,
+            "url": fallback_url,
             "timestamp": now,
         }
+        return {"url": fallback_url}
 
-        return {"url": stream_url}
+    raise HTTPException(
+        status_code=404,
+        detail="Stream direto indisponível no momento",
+    )
 
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Erro ao extrair áudio: {exc}",
-        )
 
 @app.post("/api/tracks")
 async def search_tracks(
@@ -500,7 +552,7 @@ async def search_tracks(
     }
 
     try:
-        result_limit = 100 if payload.artist_search else 16
+        result_limit = 100 if payload.artist_search else 12
         search_target = f"ytsearch{result_limit}:{query}"
 
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -508,6 +560,7 @@ async def search_tracks(
             entries = (info or {}).get("entries") or []
 
         tracks = []
+        all_valid_entries = []
 
         for entry in entries:
             if not entry or not entry.get("id"):
@@ -517,25 +570,29 @@ async def search_tracks(
             title = entry.get("title") or "Sem título"
             creator = entry.get("uploader") or entry.get("channel") or "Artista"
 
-            if payload.artist_search:
-                if not matches_artist(query, title, creator):
-                    continue
-                display_artist = query
-            else:
-                display_artist = extract_artist_name(title, creator, query)
-
             thumbs = entry.get("thumbnails") or []
             thumb_url = entry.get("thumbnail") or (
                 thumbs[-1]["url"] if thumbs else ""
             )
 
-            tracks.append({
+            track_item = {
                 "id": entry["id"],
                 "title": title,
-                "artist": display_artist,
+                "artist": creator,
                 "duration": format_duration(duration_sec),
                 "thumbnail": thumb_url,
-            })
+            }
+            all_valid_entries.append(track_item)
+
+            if payload.artist_search and not matches_artist(query, title, creator):
+                continue
+
+            tracks.append(track_item)
+
+        # Se o usuário digitou com erro ortográfico (ex: "fed fabricio") e o filtro estrito filtrou demais,
+        # retorna todos os resultados encontrados pelo YouTube para aquele cantor (até 100 músicas)
+        if payload.artist_search and len(tracks) < 10 and all_valid_entries:
+            tracks = all_valid_entries
 
         return {"tracks": tracks}
 
@@ -544,5 +601,6 @@ async def search_tracks(
             status_code=500,
             detail=f"Erro na busca: {exc}",
         )
+
 
 app.mount("/", StaticFiles(directory="."), name="static")
