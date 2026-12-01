@@ -121,19 +121,141 @@
     let queue = [];
     let currentIndex = 0;
     let activeTrackId = null;
-    let retriedCurrentTrack = false;
     let lastKnownTime = 0;
     let isSeeking = false;
     const sessionUrlCache = new Map();
 
-    // Carregamento contínuo em segundo plano
     audio.preload = 'auto';
 
-    // Integração com MediaSession nativa do celular:
-    // - Mantém tocando minimizado ou com tela bloqueada
-    // - Permite beeps de notificação (99, iFood, WhatsApp) sem interromper
-    // - Pausa sozinho se outro app de mídia (Instagram, YouTube) pedir foco de áudio
-    function setupMediaSession(track) {
+    let ytPlayer = null;
+    let ytReady = false;
+    let usingYtEngine = false;
+    let ytProgressTimer = null;
+    let pendingYtRequest = null;
+
+    function initYoutubeEngine() {
+      if (document.getElementById('ytHiddenWrap')) return;
+
+      const wrap = document.createElement('div');
+      wrap.id = 'ytHiddenWrap';
+      wrap.style.cssText =
+        'position:fixed;bottom:0;right:0;width:1px;height:1px;opacity:0.01;pointer-events:none;z-index:-1;overflow:hidden;';
+      const target = document.createElement('div');
+      target.id = 'ytHiddenPlayer';
+      wrap.appendChild(target);
+      document.body.appendChild(wrap);
+
+      const scriptTag = document.createElement('script');
+      scriptTag.src = 'https://www.youtube.com/iframe_api';
+      document.head.appendChild(scriptTag);
+    }
+
+    window.onYouTubeIframeAPIReady = function () {
+      ytPlayer = new YT.Player('ytHiddenPlayer', {
+        height: '1',
+        width: '1',
+        playerVars: {
+          autoplay: 1,
+          controls: 0,
+          disablekb: 1,
+          fs: 0,
+          modestbranding: 1,
+          playsinline: 1,
+          rel: 0
+        },
+        events: {
+          onReady: () => {
+            ytReady = true;
+            ytPlayer.setVolume(Number(volumeBar.value) * 100);
+            if (pendingYtRequest) {
+              const req = pendingYtRequest;
+              pendingYtRequest = null;
+              startYoutubePlayback(req.videoId, req.startSeconds);
+            }
+          },
+          onStateChange: (event) => {
+            if (!usingYtEngine) return;
+            const track = queue[currentIndex];
+
+            if (event.data === YT.PlayerState.PLAYING) {
+              playBtn.textContent = '⏸️';
+              updateMediaSessionState(track, 'playing');
+              startYtProgressUpdater();
+            } else if (event.data === YT.PlayerState.BUFFERING) {
+              playBtn.textContent = '⏳';
+            } else if (event.data === YT.PlayerState.PAUSED) {
+              playBtn.textContent = '▶️';
+              updateMediaSessionState(track, 'paused');
+            } else if (event.data === YT.PlayerState.ENDED) {
+              stopYtProgressUpdater();
+              lastKnownTime = 0;
+              nextTrack();
+            }
+          },
+          onError: () => {
+            if (usingYtEngine) {
+              stopYtProgressUpdater();
+              nextTrack();
+            }
+          }
+        }
+      });
+    };
+
+    function startYtProgressUpdater() {
+      stopYtProgressUpdater();
+      ytProgressTimer = setInterval(() => {
+        if (!usingYtEngine || !ytReady || !ytPlayer || isSeeking) return;
+        const cur = ytPlayer.getCurrentTime ? ytPlayer.getCurrentTime() : 0;
+        const dur = ytPlayer.getDuration ? ytPlayer.getDuration() : 0;
+        if (cur > 0) {
+          lastKnownTime = cur;
+        }
+        if (dur > 0) {
+          seekBar.value = (cur / dur) * 100;
+          currentTimeEl.textContent = formatTime(cur);
+          totalTimeEl.textContent = formatTime(dur);
+        }
+      }, 500);
+    }
+
+    function stopYtProgressUpdater() {
+      if (ytProgressTimer) {
+        clearInterval(ytProgressTimer);
+        ytProgressTimer = null;
+      }
+    }
+
+    function startYoutubePlayback(videoId, startSeconds = 0) {
+      usingYtEngine = true;
+      audio.pause();
+      audio.removeAttribute('src');
+
+      if (!ytReady || !ytPlayer || typeof ytPlayer.loadVideoById !== 'function') {
+        pendingYtRequest = { videoId, startSeconds };
+        initYoutubeEngine();
+        return;
+      }
+
+      ytPlayer.setVolume(Number(volumeBar.value) * 100);
+      ytPlayer.loadVideoById({
+        videoId: videoId,
+        startSeconds: startSeconds > 2 ? startSeconds : 0
+      });
+    }
+
+    function stopYoutubePlayback() {
+      usingYtEngine = false;
+      pendingYtRequest = null;
+      stopYtProgressUpdater();
+      if (ytReady && ytPlayer && typeof ytPlayer.stopVideo === 'function') {
+        ytPlayer.stopVideo();
+      }
+    }
+
+    initYoutubeEngine();
+
+    function updateMediaSessionState(track, state = 'playing') {
       if (!('mediaSession' in navigator) || !track) return;
       try {
         navigator.mediaSession.metadata = new MediaMetadata({
@@ -144,24 +266,11 @@
             ? [{ src: track.thumbnail, sizes: '512x512', type: 'image/jpeg' }]
             : [{ src: '/icon.svg', sizes: '512x512', type: 'image/svg+xml' }]
         });
-
-        navigator.mediaSession.setActionHandler('play', () => {
-          audio.play().catch(() => {});
-        });
-
-        navigator.mediaSession.setActionHandler('pause', () => {
-          audio.pause();
-        });
-
+        navigator.mediaSession.playbackState = state;
+        navigator.mediaSession.setActionHandler('play', playTrack);
+        navigator.mediaSession.setActionHandler('pause', pauseTrack);
         navigator.mediaSession.setActionHandler('previoustrack', prevTrack);
         navigator.mediaSession.setActionHandler('nexttrack', nextTrack);
-
-        navigator.mediaSession.setActionHandler('seekto', (details) => {
-          if (details.seekTime !== undefined && audio.duration) {
-            audio.currentTime = details.seekTime;
-            lastKnownTime = details.seekTime;
-          }
-        });
       } catch (e) {}
     }
 
@@ -225,7 +334,7 @@
 
         card.addEventListener('click', () => {
           currentIndex = index;
-          loadNextTrack(currentIndex);
+          loadTrackAtIndex(currentIndex);
         });
 
         resultsGrid.appendChild(card);
@@ -245,7 +354,7 @@
 
       if (response.status === 401 || response.status === 403) {
         window.location.href = '/';
-        throw new Error('Sessão inválida.');
+        throw new Error('Sessão expirada');
       }
 
       if (!response.ok) {
@@ -270,16 +379,13 @@
       }
     }
 
-    async function loadNextTrack(index = 0) {
+    async function loadTrackAtIndex(index = 0) {
       const track = queue[index];
-
-      if (!track) {
-        return;
-      }
+      if (!track) return;
 
       activeTrackId = track.id;
-      retriedCurrentTrack = false;
       lastKnownTime = 0;
+      stopYoutubePlayback();
 
       seekBar.value = 0;
       currentTimeEl.textContent = '0:00';
@@ -292,106 +398,101 @@
         : '♪';
 
       playBtn.textContent = '⏳';
-      setupMediaSession(track);
+      updateMediaSessionState(track, 'playing');
 
       try {
         const audioUrl = await fetchTrack(track.id);
-
         if (activeTrackId !== track.id) return;
 
         if (!audioUrl) {
-          throw new Error('Sem URL de áudio');
+          throw new Error('URL vazia');
         }
 
         audio.src = audioUrl;
         audio.volume = Number(volumeBar.value);
-        audio.load();
         await audio.play();
 
         playBtn.textContent = '⏸️';
         prefetchNextTrack(index);
-      } catch (error) {
-        console.error('Erro ao reproduzir:', error);
-        playBtn.textContent = '▶️';
+      } catch (err) {
+        if (activeTrackId === track.id) {
+          startYoutubePlayback(track.id, 0);
+        }
       }
     }
 
-    // Se reconectar o stream, retoma exatamente do segundo salvo (lastKnownTime) sem voltar para o início
-    audio.addEventListener('error', async () => {
+    audio.addEventListener('error', () => {
+      if (usingYtEngine) return;
       const track = queue[currentIndex];
-      if (!track || retriedCurrentTrack) {
+      if (!track) {
         playBtn.textContent = '▶️';
         return;
       }
-
-      retriedCurrentTrack = true;
-      const resumeSecond = lastKnownTime;
-      sessionUrlCache.delete(track.id);
-
-      try {
-        const freshUrl = await fetchTrack(track.id, true);
-        if (freshUrl && activeTrackId === track.id) {
-          audio.src = freshUrl;
-          audio.load();
-
-          if (resumeSecond > 1) {
-            audio.addEventListener(
-              'loadedmetadata',
-              () => {
-                if (resumeSecond < (audio.duration || Infinity)) {
-                  audio.currentTime = resumeSecond;
-                }
-              },
-              { once: true }
-            );
-          }
-
-          await audio.play();
-          playBtn.textContent = '⏸️';
-        }
-      } catch (e) {
-        playBtn.textContent = '▶️';
-      }
+      startYoutubePlayback(track.id, lastKnownTime);
     });
 
     audio.addEventListener('play', () => {
-      playBtn.textContent = '⏸️';
-      if ('mediaSession' in navigator) {
-        navigator.mediaSession.playbackState = 'playing';
+      if (!usingYtEngine) {
+        playBtn.textContent = '⏸️';
+        updateMediaSessionState(queue[currentIndex], 'playing');
       }
     });
 
     audio.addEventListener('pause', () => {
-      if (!audio.ended) {
+      if (!usingYtEngine && !audio.ended) {
         playBtn.textContent = '▶️';
-        if ('mediaSession' in navigator) {
-          navigator.mediaSession.playbackState = 'paused';
-        }
+        updateMediaSessionState(queue[currentIndex], 'paused');
       }
     });
 
-    audio.addEventListener('waiting', () => {
-      playBtn.textContent = '⏳';
-    });
+    function playTrack() {
+      const track = queue[currentIndex];
+      if (usingYtEngine && ytReady && ytPlayer) {
+        ytPlayer.playVideo();
+        playBtn.textContent = '⏸️';
+        updateMediaSessionState(track, 'playing');
+        return;
+      }
 
-    audio.addEventListener('playing', () => {
+      if (!audio.src) {
+        if (queue.length > 0) {
+          loadTrackAtIndex(currentIndex);
+        }
+        return;
+      }
+
+      audio.play().catch(() => {
+        if (track) startYoutubePlayback(track.id, lastKnownTime);
+      });
       playBtn.textContent = '⏸️';
-    });
+    }
+
+    function pauseTrack() {
+      const track = queue[currentIndex];
+      if (usingYtEngine && ytReady && ytPlayer) {
+        ytPlayer.pauseVideo();
+        playBtn.textContent = '▶️';
+        updateMediaSessionState(track, 'paused');
+        return;
+      }
+      audio.pause();
+      playBtn.textContent = '▶️';
+    }
 
     function nextTrack() {
       if (queue.length === 0) return;
       currentIndex = (currentIndex + 1) % queue.length;
-      loadNextTrack(currentIndex);
+      loadTrackAtIndex(currentIndex);
     }
 
     function prevTrack() {
       if (queue.length === 0) return;
       currentIndex = (currentIndex - 1 + queue.length) % queue.length;
-      loadNextTrack(currentIndex);
+      loadTrackAtIndex(currentIndex);
     }
 
     audio.addEventListener('timeupdate', () => {
-      if (audio.duration && !isSeeking) {
+      if (!usingYtEngine && audio.duration && !isSeeking) {
         if (audio.currentTime > 0) {
           lastKnownTime = audio.currentTime;
         }
@@ -410,60 +511,71 @@
     }, { passive: true });
 
     seekBar.addEventListener('change', () => {
-      if (audio.duration) {
-        const newTime = (Number(seekBar.value) / 100) * audio.duration;
-        lastKnownTime = newTime;
-        audio.currentTime = newTime;
+      const pct = Number(seekBar.value) / 100;
+      if (usingYtEngine && ytReady && ytPlayer && ytPlayer.getDuration) {
+        const dur = ytPlayer.getDuration();
+        if (dur > 0) {
+          const target = pct * dur;
+          lastKnownTime = target;
+          ytPlayer.seekTo(target, true);
+        }
+      } else if (audio.duration) {
+        const target = pct * audio.duration;
+        lastKnownTime = target;
+        audio.currentTime = target;
       }
       isSeeking = false;
     });
 
     audio.addEventListener('ended', () => {
-      lastKnownTime = 0;
-      nextTrack();
+      if (!usingYtEngine) {
+        lastKnownTime = 0;
+        nextTrack();
+      }
     });
 
     volumeBar.addEventListener('input', () => {
-      audio.volume = Number(volumeBar.value);
+      const vol = Number(volumeBar.value);
+      audio.volume = vol;
+      if (ytReady && ytPlayer && typeof ytPlayer.setVolume === 'function') {
+        ytPlayer.setVolume(vol * 100);
+      }
     });
 
     playBtn.addEventListener('click', () => {
+      if (usingYtEngine && ytReady && ytPlayer) {
+        const state = ytPlayer.getPlayerState();
+        if (state === YT.PlayerState.PLAYING) {
+          pauseTrack();
+        } else {
+          playTrack();
+        }
+        return;
+      }
+
       if (!audio.src) {
         if (queue.length > 0) {
-          loadNextTrack(currentIndex);
+          loadTrackAtIndex(currentIndex);
         }
         return;
       }
 
       if (audio.paused) {
-        audio.play().catch(() => {});
-        playBtn.textContent = '⏸️';
+        playTrack();
       } else {
-        audio.pause();
-        playBtn.textContent = '▶️';
+        pauseTrack();
       }
     });
 
     prevBtn.addEventListener('click', prevTrack);
     nextBtn.addEventListener('click', nextTrack);
 
-    async function loadArtist100Songs(customArtist = '') {
-      const params = new URLSearchParams(window.location.search);
-      const artistName = (customArtist || params.get('cantor') || '').trim();
-
-      if (!artistName) {
-        sectionTitle.textContent = 'Digite o nome de um cantor ou dupla acima para buscar 100 músicas.';
-        return;
-      }
-
-      const newUrl = `${window.location.pathname}?cantor=${encodeURIComponent(artistName)}`;
-      window.history.replaceState({}, '', newUrl);
-      artistSearchInput.value = artistName;
-
-      document.title = `100 Músicas de ${artistName} - MySound`;
+    async function loadArtist100(artistName) {
       pageArtistTitle.textContent = artistName;
-      sectionTitle.textContent = `Carregando até 100 músicas exclusivas de "${artistName}"...`;
-      resultsGrid.innerHTML = '<p style="color: #94a3b8;">Buscando repertório completo do artista...</p>';
+      artistSearchInput.value = artistName;
+      sectionTitle.textContent = `Buscando até 100 músicas de "${artistName}"...`;
+      resultsGrid.innerHTML =
+        '<p style="color: #94a3b8;">Carregando repertório completo do artista...</p>';
 
       try {
         const response = await fetch('/api/tracks', {
@@ -486,31 +598,37 @@
 
         const data = await response.json();
         const foundTracks = data.tracks || [];
+
         queue = shuffleTracks(foundTracks);
         currentIndex = 0;
 
-        sectionTitle.textContent = `${queue.length} músicas encontradas de "${artistName}" — ordem aleatória`;
+        sectionTitle.textContent = `${queue.length} músicas encontradas de "${artistName}" (ordem aleatória)`;
         renderArtistTracks(queue);
 
         if (queue.length > 0) {
-          loadNextTrack(0);
+          loadTrackAtIndex(0);
         }
-      } catch (error) {
-        console.error('Erro ao buscar músicas do artista:', error);
-        sectionTitle.textContent = `Não foi possível carregar as músicas de "${artistName}".`;
-        resultsGrid.innerHTML = '<p style="color: #94a3b8;">Tente atualizar a página em alguns instantes.</p>';
+      } catch (err) {
+        console.error('Erro ao buscar artista:', err);
+        sectionTitle.textContent = 'Não foi possível carregar as músicas deste artista.';
+        resultsGrid.innerHTML =
+          '<p style="color: #94a3b8;">Tente novamente em alguns instantes.</p>';
       }
     }
 
     artistSearchForm.addEventListener('submit', (event) => {
       event.preventDefault();
-      const query = artistSearchInput.value.trim();
-      if (query) {
-        loadArtist100Songs(query);
-      }
+      const typedArtist = artistSearchInput.value.trim();
+      if (!typedArtist) return;
+
+      const newUrl = `/artista.html?cantor=${encodeURIComponent(typedArtist)}`;
+      window.history.pushState({ cantor: typedArtist }, '', newUrl);
+      loadArtist100(typedArtist);
     });
 
-    loadArtist100Songs();
+    const params = new URLSearchParams(window.location.search);
+    const initialArtist = params.get('cantor') || 'Fred & Fabrício';
+    loadArtist100(initialArtist);
   </script>
 </body>
 </html>

@@ -6,10 +6,9 @@ import re
 import secrets
 import time
 import unicodedata
-import urllib.request
 
-from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi import FastAPI, Header, HTTPException
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -20,7 +19,7 @@ app = FastAPI()
 USERS_FILE = "allowed_users.json"
 MAX_USERS = 2
 SESSION_TTL_SECONDS = 86400 * 7
-CACHE_TTL_SECONDS = 1800
+CACHE_TTL_SECONDS = 240
 
 cache = {}
 sessions = {}
@@ -174,22 +173,14 @@ def create_session(username: str) -> str:
     return token
 
 
-def require_authorized_user(
-    authorization: str | None = None,
-    token_query: str | None = None,
-) -> str:
-    token = ""
-    if authorization and authorization.startswith("Bearer "):
-        token = authorization.split(" ", 1)[1].strip()
-    elif token_query:
-        token = token_query.strip()
-
-    if not token:
+def require_authorized_user(authorization: str | None) -> str:
+    if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(
             status_code=401,
             detail="Autenticação necessária",
         )
 
+    token = authorization.split(" ", 1)[1].strip()
     session = sessions.get(token)
 
     if not session:
@@ -265,7 +256,7 @@ def format_duration(seconds):
     return f"{mins}:{secs:02d}"
 
 
-def pick_light_audio_url(info: dict) -> tuple[str, str]:
+def pick_light_audio_url(info: dict) -> str:
     formats = info.get("formats") or []
 
     audio_only = [
@@ -273,88 +264,28 @@ def pick_light_audio_url(info: dict) -> tuple[str, str]:
         if item.get("vcodec") == "none"
         and item.get("acodec") != "none"
         and item.get("url")
-        and not str(item.get("protocol", "")).startswith("m3u8")
     ]
 
-    if not audio_only:
-        audio_only = [
-            item for item in formats
-            if item.get("vcodec") == "none"
-            and item.get("acodec") != "none"
-            and item.get("url")
-        ]
-
     if audio_only:
-        # Prioriza m4a/mp4 para melhor suporte a buffer contínuo no celular
-        m4a_pool = [
-            item for item in audio_only
-            if item.get("ext") in ("m4a", "mp4")
-            and (item.get("abr") or item.get("tbr") or 999) <= 140
-        ]
         under_104k = [
             item for item in audio_only
             if (item.get("abr") or item.get("tbr") or 999) <= 104
         ]
 
-        pool = m4a_pool or under_104k or audio_only
+        pool = under_104k if under_104k else audio_only
         best_match = max(
             pool,
             key=lambda item: item.get("abr") or item.get("tbr") or 0,
         )
-        ext = best_match.get("ext") or "webm"
-        mime = "audio/mp4" if ext in ("m4a", "mp4") else "audio/webm"
-        return best_match["url"], mime
+        return best_match["url"]
 
     if info.get("url"):
-        return info["url"], "audio/mp4"
+        return info["url"]
 
     raise HTTPException(
         status_code=404,
         detail="Stream de áudio não encontrado",
     )
-
-
-def extract_cached_stream_info(track_id: str, refresh: bool = False) -> dict:
-    now = time.time()
-    cached = cache.get(track_id)
-
-    if (
-        not refresh
-        and cached
-        and now - cached["timestamp"] < CACHE_TTL_SECONDS
-    ):
-        return cached
-
-    if cached:
-        del cache[track_id]
-
-    ydl_opts = {
-        "format": "bestaudio[ext=m4a][abr<=128]/bestaudio[abr<=104]/bestaudio/best",
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
-    }
-
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(
-            f"https://www.youtube.com/watch?v={track_id}",
-            download=False,
-        )
-
-    if not info:
-        raise HTTPException(
-            status_code=404,
-            detail="Faixa não encontrada",
-        )
-
-    stream_url, mime_type = pick_light_audio_url(info)
-    entry = {
-        "url": stream_url,
-        "mime": mime_type,
-        "timestamp": now,
-    }
-    cache[track_id] = entry
-    return entry
 
 
 @app.get("/")
@@ -480,14 +411,47 @@ async def get_track(
 ):
     require_authorized_user(authorization)
 
-    token = ""
-    if authorization and authorization.startswith("Bearer "):
-        token = authorization.split(" ", 1)[1].strip()
+    now = time.time()
+    cached = cache.get(track_id)
+
+    if (
+        not refresh
+        and cached
+        and now - cached["timestamp"] < CACHE_TTL_SECONDS
+    ):
+        return {"url": cached["url"]}
+
+    if cached:
+        del cache[track_id]
+
+    ydl_opts = {
+        "format": "bestaudio[abr<=96]/bestaudio/best",
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+    }
 
     try:
-        extract_cached_stream_info(track_id, refresh=refresh)
-        proxy_url = f"/api/stream/{track_id}?token={token}"
-        return {"url": proxy_url}
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(
+                f"https://www.youtube.com/watch?v={track_id}",
+                download=False,
+            )
+
+        if not info:
+            raise HTTPException(
+                status_code=404,
+                detail="Faixa não encontrada",
+            )
+
+        stream_url = pick_light_audio_url(info)
+        cache[track_id] = {
+            "url": stream_url,
+            "timestamp": now,
+        }
+
+        return {"url": stream_url}
+
     except HTTPException:
         raise
     except Exception as exc:
@@ -495,79 +459,6 @@ async def get_track(
             status_code=500,
             detail=f"Erro ao extrair áudio: {exc}",
         )
-
-
-@app.get("/api/stream/{track_id}")
-async def stream_track_audio(
-    track_id: str,
-    request: Request,
-    token: str | None = None,
-    authorization: str | None = Header(default=None),
-):
-    require_authorized_user(authorization, token_query=token)
-
-    try:
-        stream_info = extract_cached_stream_info(track_id, refresh=False)
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
-
-    target_url = stream_info["url"]
-    mime_type = stream_info.get("mime", "audio/mp4")
-
-    req_headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Linux; Android 13; Pixel 7) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/120.0.0.0 Mobile Safari/537.36"
-        )
-    }
-
-    range_header = request.headers.get("range")
-    if range_header:
-        req_headers["Range"] = range_header
-
-    upstream_req = urllib.request.Request(target_url, headers=req_headers)
-
-    try:
-        upstream_resp = urllib.request.urlopen(upstream_req, timeout=20)
-    except Exception:
-        # Se a URL expirou, renova uma vez automaticamente
-        stream_info = extract_cached_stream_info(track_id, refresh=True)
-        upstream_req = urllib.request.Request(stream_info["url"], headers=req_headers)
-        upstream_resp = urllib.request.urlopen(upstream_req, timeout=20)
-
-    status_code = getattr(upstream_resp, "status", 200)
-    response_headers = {
-        "Accept-Ranges": "bytes",
-        "Cache-Control": "no-cache",
-    }
-
-    for header_name in ("Content-Length", "Content-Range"):
-        val = upstream_resp.headers.get(header_name)
-        if val:
-            response_headers[header_name] = val
-
-    content_type = upstream_resp.headers.get("Content-Type") or mime_type
-
-    def iter_chunks():
-        try:
-            while True:
-                chunk = upstream_resp.read(65536)
-                if not chunk:
-                    break
-                yield chunk
-        finally:
-            try:
-                upstream_resp.close()
-            except Exception:
-                pass
-
-    return StreamingResponse(
-        iter_chunks(),
-        status_code=status_code,
-        media_type=content_type,
-        headers=response_headers,
-    )
 
 
 @app.post("/api/tracks")
