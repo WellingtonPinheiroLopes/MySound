@@ -95,6 +95,21 @@ def test_media_session_does_not_report_playing_before_audio_starts(app):
 
 
 @pytest.mark.parametrize("app", APPS)
+def test_player_debug_mode_is_opt_in_and_records_lifecycle_events(app):
+    source = (
+        (ROOT / "script.js").read_text()
+        if app == "index"
+        else (ROOT / "artista.html").read_text()
+    )
+
+    assert "get('debug') === 'player'" in source
+    assert "recordPlayerDebug('visibilitychange')" in source
+    assert "recordPlayerDebug('audio-pause'" in source
+    assert "recordPlayerDebug('youtube-paused')" in source
+    assert "mysound_player_debug" in source
+
+
+@pytest.mark.parametrize("app", APPS)
 def test_hidden_audio_failure_uses_playback_fallback(app):
     data = run_player(app, "hidden_audio_failure")
 

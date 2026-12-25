@@ -75,6 +75,7 @@ window.addEventListener('storage', (event) => {
 
 document.addEventListener('visibilitychange', () => {
   syncAuthFromStorage();
+  recordPlayerDebug('visibilitychange');
 });
 
 let queue = [];
@@ -155,6 +156,7 @@ window.onYouTubeIframeAPIReady = function () {
         const track = queue[currentIndex];
 
         if (event.data === YT.PlayerState.PLAYING) {
+          recordPlayerDebug('youtube-playing');
           advancingTrack = false;
           playBtn.textContent = '⏸️';
           updateMediaSessionState(track, 'playing');
@@ -164,6 +166,7 @@ window.onYouTubeIframeAPIReady = function () {
         } else if (event.data === YT.PlayerState.CUED) {
           ytPlayer.playVideo();
         } else if (event.data === YT.PlayerState.PAUSED) {
+          recordPlayerDebug('youtube-paused');
           const cur = ytPlayer.getCurrentTime ? ytPlayer.getCurrentTime() : 0;
           const dur = ytPlayer.getDuration ? ytPlayer.getDuration() : 0;
           if (dur > 0 && dur - cur <= 1.2) {
@@ -220,6 +223,7 @@ function stopYtProgressUpdater() {
 }
 
 function startYoutubePlayback(videoId, startSeconds = 0) {
+  recordPlayerDebug('youtube-fallback-start', { videoId, startSeconds });
   usingYtEngine = true;
   audio.pause();
   audio.removeAttribute('src');
@@ -249,6 +253,41 @@ function stopYoutubePlayback() {
   if (ytReady && ytPlayer && typeof ytPlayer.stopVideo === 'function') {
     ytPlayer.stopVideo();
   }
+}
+
+const playerDebugEnabled = new URLSearchParams(window.location.search).get('debug') === 'player';
+const playerDebugLog = [];
+function recordPlayerDebug(event, details = {}) {
+  if (!playerDebugEnabled) return;
+  const entry = {
+    at: new Date().toISOString(),
+    event,
+    engine: usingYtEngine ? 'youtube-iframe' : 'html-audio',
+    audioPaused: audio.paused,
+    audioReadyState: audio.readyState,
+    audioSrcPresent: !!audio.src,
+    mediaSessionState: navigator.mediaSession ? navigator.mediaSession.playbackState : 'unavailable',
+    visibility: document.visibilityState,
+    ...details,
+  };
+  playerDebugLog.push(entry);
+  try {
+    sessionStorage.setItem('mysound_player_debug', JSON.stringify(playerDebugLog));
+  } catch (e) {}
+}
+
+if (playerDebugEnabled) {
+  window.mysoundPlayerDebug = {
+    read() {
+      return playerDebugLog.slice();
+    },
+    clear() {
+      playerDebugLog.length = 0;
+      try {
+        sessionStorage.removeItem('mysound_player_debug');
+      } catch (e) {}
+    },
+  };
 }
 
 initYoutubeEngine();
@@ -757,6 +796,7 @@ audio.addEventListener('error', () => {
 });
 
 audio.addEventListener('play', () => {
+  recordPlayerDebug('audio-play');
   if (!usingYtEngine) {
     advancingTrack = false;
     playBtn.textContent = '⏸️';
@@ -765,6 +805,7 @@ audio.addEventListener('play', () => {
 });
 
 audio.addEventListener('pause', () => {
+  recordPlayerDebug('audio-pause', { ended: audio.ended });
   if (!usingYtEngine && !audio.ended) {
     if (audio.duration && audio.duration - audio.currentTime <= 0.8) {
       advanceToNextTrackSafely();
