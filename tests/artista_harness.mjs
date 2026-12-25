@@ -59,6 +59,8 @@ const window = {
   history: {
     pushState() {},
   },
+  addEventListener() {},
+  removeEventListener() {},
 };
 
 const document = {
@@ -67,6 +69,8 @@ const document = {
   head: { appendChild() {} },
   body: { appendChild() {} },
   querySelectorAll: () => [],
+  addEventListener() {},
+  removeEventListener() {},
 };
 
 const storage = {

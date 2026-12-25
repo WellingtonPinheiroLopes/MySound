@@ -49,6 +49,34 @@ if (loggedEmail) {
   sessionStorage.setItem('mysound_email', loggedEmail);
 }
 
+function syncAuthFromStorage() {
+  const storedToken =
+    localStorage.getItem('mysound_token') ||
+    sessionStorage.getItem('mysound_token') ||
+    '';
+  const storedEmail =
+    localStorage.getItem('mysound_email') ||
+    sessionStorage.getItem('mysound_email') ||
+    '';
+
+  if (storedToken) {
+    authToken = storedToken;
+  }
+  if (storedEmail) {
+    loggedEmail = storedEmail;
+  }
+}
+
+window.addEventListener('storage', (event) => {
+  if (event.key === 'mysound_token' || event.key === 'mysound_email') {
+    syncAuthFromStorage();
+  }
+});
+
+document.addEventListener('visibilitychange', () => {
+  syncAuthFromStorage();
+});
+
 let queue = [];
 let currentIndex = 0;
 let activeTrackId = null;
@@ -56,6 +84,7 @@ let lastKnownTime = 0;
 let isSeeking = false;
 let advancingTrack = false;
 let initialSearchDone = false;
+let recoveringAudio = false;
 
 const sessionUrlCache = new Map();
 audio.preload = 'auto';
@@ -225,7 +254,13 @@ function stopYoutubePlayback() {
 initYoutubeEngine();
 
 // --- MediaSession Nativa ---
-function updateMediaSessionState(track, state = 'playing') {
+function setMediaActionHandler(action, handler) {
+  try {
+    navigator.mediaSession.setActionHandler(action, handler);
+  } catch (e) {}
+}
+
+function updateMediaSessionState(track, state = 'paused') {
   if (!('mediaSession' in navigator) || !track) return;
   try {
     navigator.mediaSession.metadata = new MediaMetadata({
@@ -236,17 +271,38 @@ function updateMediaSessionState(track, state = 'playing') {
         ? [{ src: track.thumbnail, sizes: '512x512', type: 'image/jpeg' }]
         : [{ src: '/icon.svg', sizes: '512x512', type: 'image/svg+xml' }]
     });
-    navigator.mediaSession.playbackState = state;
-    navigator.mediaSession.setActionHandler('play', playTrack);
-    navigator.mediaSession.setActionHandler('pause', pauseTrack);
-    navigator.mediaSession.setActionHandler('previoustrack', prevTrack);
-    navigator.mediaSession.setActionHandler('nexttrack', nextTrack);
   } catch (e) {}
+  try {
+    navigator.mediaSession.playbackState = state;
+  } catch (e) {}
+  setMediaActionHandler('play', playTrack);
+  setMediaActionHandler('pause', pauseTrack);
+  setMediaActionHandler('previoustrack', prevTrack);
+  setMediaActionHandler('nexttrack', nextTrack);
+  setMediaActionHandler('seekto', handleMediaSeek);
+}
+
+function seekToTime(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return;
+
+  if (usingYtEngine && ytReady && ytPlayer && typeof ytPlayer.seekTo === 'function') {
+    lastKnownTime = seconds;
+    ytPlayer.seekTo(seconds, true);
+  } else if (audio.duration && Number.isFinite(audio.duration)) {
+    lastKnownTime = seconds;
+    audio.currentTime = seconds;
+  }
+}
+
+function handleMediaSeek(details) {
+  if (!details || details.seekTime === undefined || details.seekTime === null) return;
+  seekToTime(Number(details.seekTime));
 }
 
 // --- Autenticação (Intocada) ---
 
 function authHeaders(extra = {}) {
+  syncAuthFromStorage();
   const headers = { ...extra };
 
   if (authToken) {
@@ -254,6 +310,12 @@ function authHeaders(extra = {}) {
   }
 
   return headers;
+}
+
+function makeAuthError(message = 'Sessão inválida.') {
+  const error = new Error(message);
+  error.isAuthError = true;
+  return error;
 }
 
 function getErrorMessage(data, fallback) {
@@ -533,7 +595,7 @@ function renderResults(tracks) {
   });
 }
 
-async function fetchTrack(id, forceFresh = false) {
+async function fetchTrack(id, forceFresh = false, silentAuth = false) {
   if (!forceFresh && sessionUrlCache.has(id)) {
     return sessionUrlCache.get(id);
   }
@@ -545,8 +607,10 @@ async function fetchTrack(id, forceFresh = false) {
   );
 
   if (response.status === 401 || response.status === 403) {
-    showAuthScreen('Sessão expirada. Entre novamente.');
-    throw new Error('Sessão inválida.');
+    if (!silentAuth && !document.hidden) {
+      showAuthScreen('Sessão expirada. Entre novamente.');
+    }
+    throw makeAuthError('Sessão inválida.');
   }
 
   if (!response.ok) {
@@ -567,7 +631,7 @@ function prefetchNextTrack(index) {
   const nextIdx = (index + 1) % queue.length;
   const nextItem = queue[nextIdx];
   if (nextItem && !sessionUrlCache.has(nextItem.id)) {
-    fetchTrack(nextItem.id).catch(() => {});
+    fetchTrack(nextItem.id, false, true).catch(() => {});
   }
 }
 
@@ -597,7 +661,7 @@ async function loadNextTrack(index = 0) {
     : '♪';
 
   playBtn.textContent = '⏳';
-  updateMediaSessionState(track, 'playing');
+  updateMediaSessionState(track, 'paused');
 
   try {
     const audioUrl = await fetchTrack(track.id);
@@ -615,15 +679,75 @@ async function loadNextTrack(index = 0) {
     playBtn.textContent = '⏸️';
     prefetchNextTrack(currentIndex);
   } catch (error) {
-    if (activeTrackId === track.id) {
+    if (error && error.isAuthError) {
+      if (!audio.src) {
+        playBtn.textContent = '▶️';
+      }
+      return;
+    }
+
+    if (activeTrackId !== track.id) return;
+
+    if (!document.hidden) {
       startYoutubePlayback(track.id, 0);
       prefetchNextTrack(currentIndex);
+    } else {
+      playBtn.textContent = '▶️';
+      updateMediaSessionState(track, 'paused');
     }
   }
 }
 
+async function recoverAudioPlayback(track, startSeconds) {
+  if (!track || usingYtEngine || recoveringAudio) return false;
+  if (activeTrackId !== track.id) return false;
+
+  recoveringAudio = true;
+
+  try {
+    const freshUrl = await fetchTrack(track.id, true, true);
+
+    if (!freshUrl || activeTrackId !== track.id || usingYtEngine) return false;
+
+    await new Promise((resolve, reject) => {
+      const cleanup = () => {
+        audio.removeEventListener('loadedmetadata', onLoaded);
+        audio.removeEventListener('error', onError);
+      };
+      const onLoaded = () => {
+        cleanup();
+        try {
+          if (startSeconds > 0) audio.currentTime = startSeconds;
+        } catch (e) {}
+        resolve();
+      };
+      const onError = () => {
+        cleanup();
+        reject(new Error('Falha ao recarregar áudio.'));
+      };
+
+      audio.addEventListener('loadedmetadata', onLoaded, { once: true });
+      audio.addEventListener('error', onError, { once: true });
+      audio.src = freshUrl;
+      audio.volume = Number(volumeBar.value);
+      if (typeof audio.load === 'function') audio.load();
+    });
+
+    if (usingYtEngine || activeTrackId !== track.id) return false;
+
+    await audio.play();
+    playBtn.textContent = '⏸️';
+    lastKnownTime = startSeconds;
+    return true;
+  } catch (error) {
+    return false;
+  } finally {
+    recoveringAudio = false;
+  }
+}
+
 audio.addEventListener('error', () => {
-  if (usingYtEngine) return;
+  if (usingYtEngine || recoveringAudio) return;
   const track = queue[currentIndex];
 
   if (!track) {
@@ -631,7 +755,16 @@ audio.addEventListener('error', () => {
     return;
   }
 
-  startYoutubePlayback(track.id, lastKnownTime);
+  recoverAudioPlayback(track, lastKnownTime).then((recovered) => {
+    if (recovered || usingYtEngine) return;
+
+    if (!document.hidden) {
+      startYoutubePlayback(track.id, lastKnownTime);
+    } else {
+      playBtn.textContent = '▶️';
+      updateMediaSessionState(track, 'paused');
+    }
+  });
 });
 
 audio.addEventListener('play', () => {
@@ -658,7 +791,6 @@ function playTrack() {
   if (usingYtEngine && ytReady && ytPlayer) {
     ytPlayer.playVideo();
     playBtn.textContent = '⏸️';
-    updateMediaSessionState(track, 'playing');
     return;
   }
 
@@ -670,17 +802,21 @@ function playTrack() {
   }
 
   audio.play().catch(() => {
-    if (track) startYoutubePlayback(track.id, lastKnownTime);
+    if (!track) return;
+    if (!document.hidden) {
+      startYoutubePlayback(track.id, lastKnownTime);
+    } else {
+      playBtn.textContent = '▶️';
+      updateMediaSessionState(track, 'paused');
+    }
   });
   playBtn.textContent = '⏸️';
 }
 
 function pauseTrack() {
-  const track = queue[currentIndex];
   if (usingYtEngine && ytReady && ytPlayer) {
     ytPlayer.pauseVideo();
     playBtn.textContent = '▶️';
-    updateMediaSessionState(track, 'paused');
     return;
   }
   audio.pause();
@@ -733,14 +869,10 @@ seekBar.addEventListener('change', () => {
   if (usingYtEngine && ytReady && ytPlayer && ytPlayer.getDuration) {
     const dur = ytPlayer.getDuration();
     if (dur > 0) {
-      const target = pct * dur;
-      lastKnownTime = target;
-      ytPlayer.seekTo(target, true);
+      seekToTime(pct * dur);
     }
   } else if (audio.duration) {
-    const target = pct * audio.duration;
-    lastKnownTime = target;
-    audio.currentTime = target;
+    seekToTime(pct * audio.duration);
   }
   isSeeking = false;
 });
