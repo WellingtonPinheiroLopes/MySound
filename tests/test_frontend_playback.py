@@ -95,6 +95,18 @@ def test_media_session_does_not_report_playing_before_audio_starts(app):
 
 
 @pytest.mark.parametrize("app", APPS)
+def test_hidden_audio_failure_uses_playback_fallback(app):
+    data = run_player(app, "hidden_audio_failure")
+
+    assert data["error"] is None
+    after = data["afterFailure"]
+    assert after["usingYtEngine"] is True
+    assert after["ytCurrentVideoId"] in {"t1", "t2"}
+    assert after["mediaTitle"] in TRACK_TITLES
+    assert after["mediaState"] == "playing"
+
+
+@pytest.mark.parametrize("app", APPS)
 def test_audio_error_recovers_direct_stream_without_switching_to_youtube(app):
     data = run_player(app, "audio_error_recovery")
 

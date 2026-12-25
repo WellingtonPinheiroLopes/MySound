@@ -688,13 +688,8 @@ async function loadNextTrack(index = 0) {
 
     if (activeTrackId !== track.id) return;
 
-    if (!document.hidden) {
-      startYoutubePlayback(track.id, 0);
-      prefetchNextTrack(currentIndex);
-    } else {
-      playBtn.textContent = '▶️';
-      updateMediaSessionState(track, 'paused');
-    }
+    startYoutubePlayback(track.id, 0);
+    prefetchNextTrack(currentIndex);
   }
 }
 
@@ -757,13 +752,7 @@ audio.addEventListener('error', () => {
 
   recoverAudioPlayback(track, lastKnownTime).then((recovered) => {
     if (recovered || usingYtEngine) return;
-
-    if (!document.hidden) {
-      startYoutubePlayback(track.id, lastKnownTime);
-    } else {
-      playBtn.textContent = '▶️';
-      updateMediaSessionState(track, 'paused');
-    }
+    startYoutubePlayback(track.id, lastKnownTime);
   });
 });
 
@@ -802,13 +791,7 @@ function playTrack() {
   }
 
   audio.play().catch(() => {
-    if (!track) return;
-    if (!document.hidden) {
-      startYoutubePlayback(track.id, lastKnownTime);
-    } else {
-      playBtn.textContent = '▶️';
-      updateMediaSessionState(track, 'paused');
-    }
+    if (track) startYoutubePlayback(track.id, lastKnownTime);
   });
   playBtn.textContent = '⏸️';
 }

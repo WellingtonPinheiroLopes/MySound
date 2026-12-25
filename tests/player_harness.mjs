@@ -131,7 +131,7 @@ const state = {
 };
 
 audio.play = function play() {
-  if (state.audioPlayRejects) {
+  if (state.audioPlayRejects || (scenario === 'hidden_audio_failure' && state.documentHidden)) {
     return Promise.reject(new Error('NotAllowedError'));
   }
   audio.paused = false;
@@ -403,6 +403,7 @@ async function mockFetch(url, options = {}) {
       return jsonResponse(200, { url: `https://stream/${id}-fresh` });
     }
 
+
     return jsonResponse(200, { url: `https://stream/${id}` });
   }
 
@@ -605,6 +606,21 @@ if (scenario === 'background_auth_visibility') {
     await flush();
   }
   output = { ...output, loading };
+} else if (scenario === 'hidden_audio_failure') {
+  await flush();
+  if (app === 'index') {
+    await startPlayback();
+    state.documentHidden = true;
+    const handlers = mediaSession.handlers;
+    if (typeof handlers.play === 'function') handlers.play();
+  } else {
+    await flush(350);
+    state.documentHidden = true;
+    const handlers = mediaSession.handlers;
+    if (typeof handlers.play === 'function') handlers.play();
+  }
+  await flush(350);
+  output = { ...output, afterFailure: snapshot() };
 } else if (scenario === 'audio_error_recovery') {
   await flush();
   await startPlayback();
