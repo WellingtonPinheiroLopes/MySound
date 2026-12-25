@@ -262,6 +262,13 @@ def format_duration(seconds):
     return f"{mins}:{secs:02d}"
 
 
+def get_bitrate(item: dict):
+    bitrate = item.get("abr")
+    if bitrate is None:
+        bitrate = item.get("tbr")
+    return bitrate
+
+
 def pick_light_audio_url(info: dict) -> str:
     formats = info.get("formats") or []
 
@@ -272,20 +279,22 @@ def pick_light_audio_url(info: dict) -> str:
         and item.get("url")
     ]
 
-    if audio_only:
-        under_104k = [
-            item for item in audio_only
-            if (item.get("abr") or item.get("tbr") or 999) <= 104
-        ]
+    under_96k = [
+        item for item in audio_only
+        if get_bitrate(item) is not None and get_bitrate(item) <= 96
+    ]
 
-        pool = under_104k if under_104k else audio_only
-        best_match = max(
-            pool,
-            key=lambda item: item.get("abr") or item.get("tbr") or 0,
-        )
+    if under_96k:
+        best_match = max(under_96k, key=get_bitrate)
         return best_match["url"]
 
-    if info.get("url"):
+    info_bitrate = get_bitrate(info)
+
+    if (
+        info.get("url")
+        and info_bitrate is not None
+        and info_bitrate <= 96
+    ):
         return info["url"]
 
     raise HTTPException(
@@ -431,7 +440,7 @@ async def get_track(
         del cache[track_id]
 
     ydl_opts = {
-        "format": "bestaudio[abr<=96]/bestaudio/best",
+        "format": "bestaudio[abr<=96]",
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,

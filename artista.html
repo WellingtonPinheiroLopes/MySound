@@ -683,8 +683,15 @@
     });
 
     const params = new URLSearchParams(window.location.search);
-    const initialArtist = params.get('cantor') || 'Fred & Fabrício';
-    loadArtist100(initialArtist);
+    const initialArtist = (params.get('cantor') || '').trim();
+
+    if (initialArtist) {
+      loadArtist100(initialArtist);
+    } else {
+      sectionTitle.textContent = 'Busque um artista ou termo para carregar até 100 músicas.';
+      resultsGrid.innerHTML =
+        '<p style="color: #94a3b8;">Digite um artista, cantor ou dupla na busca acima.</p>';
+    }
   </script>
 </body>
 </html>
